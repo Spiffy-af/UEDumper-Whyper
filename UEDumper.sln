@@ -1,7 +1,7 @@
 ﻿
 Microsoft Visual Studio Solution File, Format Version 12.00
-# Visual Studio Version 17
-VisualStudioVersion = 17.4.33103.184
+# Visual Studio Version 18
+VisualStudioVersion = 18.12.12430.235 oobstable
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "UEDumper", "UEDumper\UEDumper.vcxproj", "{4CD4985C-6610-417E-A8EA-99D67743E789}"
 EndProject
@@ -9,18 +9,42 @@ Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
 		Debug|x86 = Debug|x86
+		Debug-PUBG|x64 = Debug-PUBG|x64
+		Debug-PUBG|x86 = Debug-PUBG|x86
+		Debug-Wardogs|x64 = Debug-Wardogs|x64
+		Debug-Wardogs|x86 = Debug-Wardogs|x86
 		Release|x64 = Release|x64
 		Release|x86 = Release|x86
+		Release-PUBG|x64 = Release-PUBG|x64
+		Release-PUBG|x86 = Release-PUBG|x86
+		Release-Wardogs|x64 = Release-Wardogs|x64
+		Release-Wardogs|x86 = Release-Wardogs|x86
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
 		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug|x64.ActiveCfg = Debug|x64
 		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug|x64.Build.0 = Debug|x64
 		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug|x86.ActiveCfg = Debug|Win32
 		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug|x86.Build.0 = Debug|Win32
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug-PUBG|x64.ActiveCfg = Debug-PUBG|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug-PUBG|x64.Build.0 = Debug-PUBG|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug-PUBG|x86.ActiveCfg = Debug-PUBG|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug-PUBG|x86.Build.0 = Debug-PUBG|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug-Wardogs|x64.ActiveCfg = Debug-Wardogs|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug-Wardogs|x64.Build.0 = Debug-Wardogs|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug-Wardogs|x86.ActiveCfg = Debug-Wardogs|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Debug-Wardogs|x86.Build.0 = Debug-Wardogs|x64
 		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release|x64.ActiveCfg = Release|x64
 		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release|x64.Build.0 = Release|x64
 		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release|x86.ActiveCfg = Release|Win32
 		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release|x86.Build.0 = Release|Win32
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release-PUBG|x64.ActiveCfg = Release-PUBG|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release-PUBG|x64.Build.0 = Release-PUBG|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release-PUBG|x86.ActiveCfg = Release-PUBG|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release-PUBG|x86.Build.0 = Release-PUBG|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release-Wardogs|x64.ActiveCfg = Release-Wardogs|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release-Wardogs|x64.Build.0 = Release-Wardogs|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release-Wardogs|x86.ActiveCfg = Release-Wardogs|x64
+		{4CD4985C-6610-417E-A8EA-99D67743E789}.Release-Wardogs|x86.Build.0 = Release-Wardogs|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

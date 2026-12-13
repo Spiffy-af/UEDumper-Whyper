@@ -265,11 +265,17 @@ std::string EngineCore::FNameToString(FName fname)
 
 	FNameEntryHeader Chunk;
 
-	int64_t namePoolChunk = Memory::read<uint64_t>(gNames + 8 * (chunkOffset + 2)) + 2 * nameOffset;
+	// Entry layout knobs (stride, header and chars offsets) are stock unless the game profile
+	// overrides them; see the FNAME_ENTRY_* block in UEdefinitions.h.
+	int64_t namePoolChunk = Memory::read<uint64_t>(gNames + 8 * (chunkOffset + 2)) + FNAME_ENTRY_STRIDE * nameOffset;
 	
-	*(uint16_t*)&Chunk = Memory::read<uint16_t>(namePoolChunk);
+	*(uint16_t*)&Chunk = Memory::read<uint16_t>(namePoolChunk + FNAME_ENTRY_HEADER_OFFSET);
 
-	const auto nameLength = Chunk.Len;
+	unsigned int nameLength = Chunk.Len;
+#ifdef FNAME_ENTRY_FIXED_LEN_MARKER_OFFSET
+	if (Memory::read<uint8_t>(namePoolChunk + FNAME_ENTRY_FIXED_LEN_MARKER_OFFSET) == FNAME_ENTRY_FIXED_LEN_MARKER_VALUE)
+		nameLength = FNAME_ENTRY_FIXED_LEN;
+#endif
 
 	if (nameLength > NAME_SIZE)
 	{
@@ -283,7 +289,7 @@ std::string EngineCore::FNameToString(FName fname)
 	if (Chunk.bIsWide) {
 		 
 		Memory::read(
-			reinterpret_cast<void*>(namePoolChunk + 2),
+			reinterpret_cast<void*>(namePoolChunk + FNAME_ENTRY_CHARS_OFFSET),
 			wtmp,
 			// safeguard against overflow and memory corruption
 			nameLength * 2
@@ -296,7 +302,7 @@ std::string EngineCore::FNameToString(FName fname)
 	else
 	{
 		Memory::read(
-			reinterpret_cast<void*>(namePoolChunk + 2),
+			reinterpret_cast<void*>(namePoolChunk + FNAME_ENTRY_CHARS_OFFSET),
 			name,
 			// safeguard against overflow and memory corruption
 			nameLength
