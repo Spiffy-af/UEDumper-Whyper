@@ -1063,58 +1063,85 @@ EngineCore::EngineCore()
 				return;
 			}
 
-			// Copy the stub into this process and call it locally (the external
-			// equivalent of PUBGEE's ipc_call). Self-check: the default key on the
-			// GObjects ciphertext must match the transcribed default block.
-			if (pubg::map_local_stub(pubg::g_decrypt_stub))
+			// Before the protector finishes, the slot points at a bootstrap inside
+			// the image instead of the generated stub, and GNames is still 0.
+			// Emulating the bootstrap is meaningless, so stop here; `loaded` stays
+			// false, so the dump can simply be retried once the game is in the lobby.
+			{
+				const uint64_t base = Memory::getBaseAddress();
+				const uint64_t imageSize = pubg::game_image_size(base);
+				if (pubg::stub_is_uninitialized(pubg::g_decrypt_stub, base, imageSize))
+				{
+					windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "ENGINECORE",
+						"Xenuine slot still points into the game image (RVA 0x%llX, image size 0x%llX): that is the "
+						"protector's bootstrap, not the generated decrypt stub. PUBG has not finished initializing; "
+						"wait until the lobby is loaded and dump again.",
+						pubg::g_decrypt_stub - base, imageSize);
+					return;
+				}
+			}
+
+			// The stub is emulated, not executed (pubg::xe). Self-check: the
+			// default key on the GObjects ciphertext must give a heap pointer.
+			// The stub is regenerated per launch, so the transcribed 12/9 block
+			// is logged for reference only; it is not expected to match.
 			{
 				const uint64_t gobjEnc = Memory::read<uint64_t>(
 					getOffsetAddress(getOffsetForName("OFFSET_GOBJECTS")));
-				uint64_t viaStub = 0;
-				const bool ok = pubg::call_local_stub(pubg::XeKey_Default, gobjEnc, viaStub);
-				const uint64_t viaMath = pubg::decrypt_default(gobjEnc);
-				if (!ok)
-				{
+				std::vector<std::string> trace;
+				const auto r = pubg::xe::run(pubg::g_decrypt_stub, pubg::XeKey_Default, gobjEnc, &trace);
+				const uint64_t viaStatic = pubg::decrypt_default_static(gobjEnc);
+				const bool match = r.ok && pubg::is_heap_object(r.value);
+				if (!r.ok)
 					windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "PUBGCRYPT",
-						"Local stub call aborted (%u pages mirrored); disabling it and using the emulator.", pubg::g_local_stub.pagesMapped);
-					pubg::g_local_stub.ready = false;
-				}
+						"Self-check (GObjects enc=0x%llX): stub emulation failed: %s", gobjEnc, pubg::xe::describe(r).c_str());
 				else
-				{
-					windows::LogWindow::Log(viaStub == viaMath ? windows::LogWindow::logLevels::LOGLEVEL_INFO
+					windows::LogWindow::Log(match ? windows::LogWindow::logLevels::LOGLEVEL_INFO
 							: windows::LogWindow::logLevels::LOGLEVEL_WARNING, "PUBGCRYPT",
-						"Self-check default key: stub=0x%llX math=0x%llX %s (%u game pages mirrored)",
-						viaStub, viaMath, viaStub == viaMath ? "(match)" : "(MISMATCH)", pubg::g_local_stub.pagesMapped);
+						"Self-check default key: enc=0x%llX stub=0x%llX %s (%d instructions emulated; 12/9 static block=0x%llX)",
+						gobjEnc, r.value, match ? "(heap pointer)" : "(NOT a heap pointer)", r.steps, viaStatic);
+				if (!match)
+				{
+					// The tail is where it went wrong; the head is mostly dispatch.
+					constexpr size_t kMaxTraceLines = 96;
+					const size_t from = trace.size() > kMaxTraceLines ? trace.size() - kMaxTraceLines : 0;
+					if (from)
+						windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "PUBGCRYPT",
+							"  ... %zu earlier instructions omitted", from);
+					for (size_t i = from; i < trace.size(); i++)
+						windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "PUBGCRYPT", "  %s", trace[i].c_str());
 				}
-			}
-			else
-			{
-				windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "PUBGCRYPT",
-					"Could not copy the Xenuine stub locally; using the emulator.");
 			}
 
 			const uint64_t holderEnc = Memory::read<uint64_t>(gNames);
+			if (!holderEnc)
+			{
+				windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "ENGINECORE",
+					"GNames holder at 0x%p is 0: the game has not created its name table yet (or OFFSET_GNAMES is wrong). "
+					"Dump again from the lobby.", reinterpret_cast<void*>(gNames));
+				return;
+			}
 			const uint64_t holder = pubg::decrypt_ptr_keyed(
 				pubg::g_decrypt_stub, pubg::XeKey_GNames, holderEnc);
 			if (!holder)
 			{
 				windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "ENGINECORE",
 					"GNames holder did not decrypt to a heap object!");
-				// Diagnostics: the keyed decrypt is a local replay of the game's
-				// key-dispatched stub (PUBGEE calls the stub in-process instead).
-				// Dump what we saw so the dispatch can be transcribed.
+				// Diagnostics: trace the emulated stub for this key and dump the
+				// stub's first page so the dispatch can be inspected offline.
 				{
-					const auto& entry = pubg::key_cache()[pubg::XeKey_GNames];
-					uint64_t walked = holderEnc;
-					pubg::apply_ops(entry.list, walked);
+					std::vector<std::string> trace;
+					const auto r = pubg::xe::run(pubg::g_decrypt_stub, pubg::XeKey_GNames, holderEnc, &trace);
 					windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "PUBGCRYPT",
-						"holderEnc=0x%llX walked=0x%llX ops=%d hardcoded=%d default=0x%llX",
-						holderEnc, walked, static_cast<int>(entry.list.ops.size()),
-						entry.list.hardcoded ? 1 : 0, pubg::decrypt_default(holderEnc));
-					for (size_t i = 0; i < entry.list.ops.size(); i++)
+						"holderEnc=0x%llX emulated=%s value=0x%llX default=0x%llX",
+						holderEnc, r.ok ? "ok" : pubg::xe::describe(r).c_str(), r.value, pubg::decrypt_default(holderEnc));
+					constexpr size_t kMaxTraceLines = 96;
+					const size_t from = trace.size() > kMaxTraceLines ? trace.size() - kMaxTraceLines : 0;
+					if (from)
 						windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "PUBGCRYPT",
-							"  op[%d] type=%d val=0x%llX", static_cast<int>(i),
-							static_cast<int>(entry.list.ops[i].type), entry.list.ops[i].val);
+							"  ... %zu earlier instructions omitted", from);
+					for (size_t i = from; i < trace.size(); i++)
+						windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "PUBGCRYPT", "  %s", trace[i].c_str());
 
 					constexpr size_t kStubDump = 0x1000;
 					std::vector<uint8_t> stubBytes(kStubDump);

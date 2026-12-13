@@ -1,6 +1,14 @@
 #pragma once
 #include "stdafx.h"
 #include <cstring>
+#include <array>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <intrin.h>
 #include "Memory/memory.h"
 #include "Frontend/Windows/LogWindow.h"
 
@@ -20,9 +28,9 @@
  *	Status (2026-12-12):								*
  *	 Verified offline: decrypt_default, resolve_class,	*
  *	 decrypt_outer and the name ciphers match PUBGEE	*
- *	 bit for bit over 200k random inputs; the stub	*
- *	 emulator selects and replays a synthetic key	*
- *	 dispatch correctly. All 50 Offset_Internal cases	*
+ *	 bit for bit over 200k random inputs. The		*
+ *	 Xenuine stub is interpreted by pubg::xe (not	*
+ *	 run in-process). All 50 Offset_Internal cases	*
  *	 are copied verbatim from PUBGEE (its own encrypt	*
  *	 table is not the exact inverse for the ROL/FOLD	*
  *	 cases, so only the decrypt side is authoritative).	*
@@ -76,9 +84,13 @@ namespace pubg
 	// Ciphers (2026-12-09 build, IDA base 0x7FF6D87C0000)
 	// ------------------------------------------------------------------
 
-	// TEncryptedObjectPtr default key (0x483ECE5B). GObjects global and every
-	// plain object-to-object field. Ops are the runtime stub's default block.
-	inline uint64_t decrypt_default(uint64_t enc)
+	// TEncryptedObjectPtr default key (0x483ECE5B), transcribed from ONE
+	// session's stub (2026-12-09). The stub is regenerated on every launch
+	// (2026-12-13 live: lea rax,[rip+d]; mov rcx,rdx; add; sub rcx,rax; rol cl;
+	// xor; rol cl -- different constants, and the SUB term is the stub's own
+	// address), so this is only a last-resort fallback when the stub cannot
+	// be emulated. Use decrypt_default (defined below), which runs the stub.
+	inline uint64_t decrypt_default_static(uint64_t enc)
 	{
 		uint64_t v = enc;
 		v ^= 0x73C954EFULL;
@@ -252,6 +264,939 @@ namespace pubg
 		return -1;
 	}
 
+
+	// ------------------------------------------------------------------
+	// Xenuine globals
+	// ------------------------------------------------------------------
+	inline constexpr uint32_t XeKey_Default      = 0x483ECE5B;
+	inline constexpr uint32_t XeKey_UWorld       = 0x483ECE8B;
+	inline constexpr uint32_t XeKey_GNames       = 0x483ECEAF;
+	inline constexpr uint32_t XeKey_GNamesData   = 0x483ECED8;
+	inline constexpr uint32_t XeKey_GNamesChunks = 0x483ECEF4;
+	inline constexpr uint32_t XeKey_GNamesEntry  = 0x483ECE43;
+	inline constexpr uint32_t XeKey_GNamesHeader = 0x483ECEC7;
+
+	// ------------------------------------------------------------------
+	// Xenuine stub emulator
+	//
+	// Every call site in the game is
+	//     mov rax, [slot]; mov rdx, <enc>; mov ecx, <key id>; call rax
+	// (OFFSET_XENUINE_DECRYPT is the slot; ~76k such sites in the 12/9 IDB).
+	// The stub is in a runtime allocation outside the image (12/9 dump:
+	// 0x7FF486FF1CA9), and the stub (or the region behind it) is regenerated,
+	// so its exact shape is not something to hardcode.
+	//
+	// WEC is read-only, so the stub is not executed here. Running it
+	// in-process at the game VA (the previous approach) needed RWX pages
+	// committed at foreign addresses plus a VEH to mirror pages on fault,
+	// and faulted on the entry page itself. Instead the stub is interpreted:
+	// a small x86-64 integer emulator runs fn(rcx = key, rdx = enc) on a
+	// private register file and stack, fetches code pages from the game on
+	// demand (cached), and follows any jmp/jcc/call/ret wherever it lands.
+	// This is a superset of the linear "parse XOR/ADD/SUB/ROL out of the
+	// first 80 bytes" approach: it handles key dispatch, junk code, far
+	// jumps and push/ret tricks without knowing the stub's layout.
+	//
+	// Unsupported instructions fail the call with the address and bytes
+	// (see xe::describe), so a new instruction is a small addition to
+	// xe::step. Writes outside the private stack also fail the call: the
+	// stub must not change game state.
+	// ------------------------------------------------------------------
+	namespace xe
+	{
+		inline constexpr uint64_t kStackBase   = 0x00000DEAD0000000ULL;
+		inline constexpr uint64_t kStackSize   = 0x2000;
+		inline constexpr uint64_t kRetSentinel = 0x00000DEADBEEF000ULL;
+		inline constexpr int      kMaxSteps    = 20000;
+
+		using page_t = std::array<uint8_t, 0x1000>;
+
+		struct code_cache_t
+		{
+			std::mutex lock;
+			std::unordered_map<uint64_t, std::shared_ptr<const page_t>> pages;
+		};
+		inline code_cache_t& code_cache() { static code_cache_t c; return c; }
+
+		inline void reset_code_cache()
+		{
+			auto& c = code_cache();
+			std::lock_guard<std::mutex> g(c.lock);
+			c.pages.clear();
+		}
+
+		// Unreadable pages come back all zero from Memory::read; those are not
+		// cached so a transient failure does not stick.
+		inline std::shared_ptr<const page_t> code_page(uint64_t page)
+		{
+			auto& c = code_cache();
+			{
+				std::lock_guard<std::mutex> g(c.lock);
+				const auto it = c.pages.find(page);
+				if (it != c.pages.end()) return it->second;
+			}
+			auto p = std::make_shared<page_t>();
+			p->fill(0);
+			Memory::read(reinterpret_cast<void*>(page), p->data(), p->size());
+			bool any = false;
+			for (const uint8_t b : *p) { if (b) { any = true; break; } }
+			if (!any) return nullptr;
+			std::lock_guard<std::mutex> g(c.lock);
+			return c.pages.emplace(page, std::move(p)).first->second;
+		}
+
+		inline bool fetch_code(uint64_t va, uint8_t* out, size_t n)
+		{
+			memset(out, 0, n);
+			if (va < 0x10000 || va > 0x7FFFFFFFFFFFULL) return false;
+			const uint64_t page = va & ~0xFFFULL;
+			const auto first = code_page(page);
+			if (!first) return false;
+			const size_t off = static_cast<size_t>(va - page);
+			const size_t inFirst = (std::min)(n, static_cast<size_t>(0x1000 - off));
+			memcpy(out, first->data() + off, inFirst);
+			if (inFirst < n)
+				if (const auto second = code_page(page + 0x1000))
+					memcpy(out + inFirst, second->data(), n - inFirst);
+			return true;
+		}
+
+		enum : int { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI };
+
+		struct cpu
+		{
+			uint64_t r[16]{};
+			uint64_t rip = 0;
+			bool cf = false, pf = false, zf = false, sf = false, of = false;
+			uint8_t stack[kStackSize]{};
+		};
+
+		inline uint64_t size_mask(int sz) { return sz >= 8 ? ~0ULL : ((1ULL << (sz * 8)) - 1); }
+		inline uint64_t sign_bit(int sz) { return 1ULL << (sz * 8 - 1); }
+		inline uint64_t sext(uint64_t v, int sz)
+		{
+			if (sz >= 8) return v;
+			const uint64_t m = size_mask(sz);
+			v &= m;
+			return (v & sign_bit(sz)) ? (v | ~m) : v;
+		}
+
+		// Byte registers: without any REX prefix, 4-7 are AH/CH/DH/BH.
+		inline uint64_t get_reg(const cpu& c, int idx, int sz, bool rex)
+		{
+			if (sz == 1 && !rex && idx >= 4 && idx < 8) return (c.r[idx - 4] >> 8) & 0xFF;
+			return c.r[idx] & size_mask(sz);
+		}
+
+		inline void set_reg(cpu& c, int idx, int sz, bool rex, uint64_t v)
+		{
+			switch (sz)
+			{
+			case 8: c.r[idx] = v; break;
+			case 4: c.r[idx] = v & 0xFFFFFFFFULL; break; // 32-bit writes zero-extend
+			case 2: c.r[idx] = (c.r[idx] & ~0xFFFFULL) | (v & 0xFFFF); break;
+			default:
+				if (!rex && idx >= 4 && idx < 8)
+					c.r[idx - 4] = (c.r[idx - 4] & ~0xFF00ULL) | ((v & 0xFF) << 8);
+				else
+					c.r[idx] = (c.r[idx] & ~0xFFULL) | (v & 0xFF);
+				break;
+			}
+		}
+
+		inline bool in_stack(uint64_t a, int sz) { return a >= kStackBase && a + sz <= kStackBase + kStackSize; }
+
+		// Reads of game data (e.g. a key table) go to the game, uncached.
+		inline bool mem_read(const cpu& c, uint64_t a, int sz, uint64_t& v)
+		{
+			v = 0;
+			if (in_stack(a, sz)) { memcpy(&v, c.stack + (a - kStackBase), sz); return true; }
+			if (a < 0x10000 || a > 0x7FFFFFFFFFFFULL) return false;
+			Memory::read(reinterpret_cast<void*>(a), &v, sz);
+			return true;
+		}
+
+		inline bool mem_write(cpu& c, uint64_t a, int sz, uint64_t v)
+		{
+			if (!in_stack(a, sz)) return false;
+			memcpy(c.stack + (a - kStackBase), &v, sz);
+			return true;
+		}
+
+		inline bool push(cpu& c, uint64_t v) { c.r[RSP] -= 8; return mem_write(c, c.r[RSP], 8, v); }
+		inline bool pop(cpu& c, uint64_t& v)
+		{
+			if (!in_stack(c.r[RSP], 8)) return false;
+			mem_read(c, c.r[RSP], 8, v);
+			c.r[RSP] += 8;
+			return true;
+		}
+
+		inline void set_szp(cpu& c, uint64_t res, int sz)
+		{
+			res &= size_mask(sz);
+			c.zf = res == 0;
+			c.sf = (res & sign_bit(sz)) != 0;
+			uint8_t x = static_cast<uint8_t>(res);
+			x ^= x >> 4; x ^= x >> 2; x ^= x >> 1;
+			c.pf = (x & 1) == 0;
+		}
+
+		// 0 ADD, 1 OR, 2 ADC, 3 SBB, 4 AND, 5 SUB, 6 XOR, 7 CMP
+		inline uint64_t alu(cpu& c, int op, uint64_t a, uint64_t b, int sz)
+		{
+			const uint64_t m = size_mask(sz), s = sign_bit(sz);
+			a &= m; b &= m;
+			uint64_t r = 0;
+			switch (op)
+			{
+			case 0: case 2:
+			{
+				const uint64_t k = (op == 2 && c.cf) ? 1 : 0;
+				r = (a + b + k) & m;
+				c.cf = k ? (r <= a) : (r < a);
+				c.of = ((a ^ r) & (b ^ r) & s) != 0;
+				break;
+			}
+			case 3: case 5: case 7:
+			{
+				const uint64_t k = (op == 3 && c.cf) ? 1 : 0;
+				r = (a - b - k) & m;
+				c.cf = a < b || (k && a == b);
+				c.of = ((a ^ b) & (a ^ r) & s) != 0;
+				break;
+			}
+			case 1: r = a | b; c.cf = c.of = false; break;
+			case 4: r = a & b; c.cf = c.of = false; break;
+			default: r = a ^ b; c.cf = c.of = false; break;
+			}
+			set_szp(c, r, sz);
+			return r;
+		}
+
+		// Group 2: 0 ROL, 1 ROR, 4 SHL, 5 SHR, 6 SAL, 7 SAR. RCL/RCR unsupported.
+		inline bool shift(cpu& c, int op, uint64_t a, unsigned cnt, int sz, uint64_t& r)
+		{
+			const unsigned bits = static_cast<unsigned>(sz * 8);
+			const uint64_t m = size_mask(sz), s = sign_bit(sz);
+			a &= m;
+			cnt &= (sz == 8) ? 63u : 31u;
+			r = a;
+			if (op == 2 || op == 3) return false;
+			if (cnt == 0) return true; // no flags change
+			switch (op)
+			{
+			case 0:
+			{
+				const unsigned n = cnt % bits;
+				r = n ? (((a << n) | (a >> (bits - n))) & m) : a;
+				c.cf = (r & 1) != 0;
+				c.of = ((r & s) != 0) != c.cf;
+				return true;
+			}
+			case 1:
+			{
+				const unsigned n = cnt % bits;
+				r = n ? (((a >> n) | (a << (bits - n))) & m) : a;
+				c.cf = (r & s) != 0;
+				c.of = ((r & s) != 0) != ((r & (s >> 1)) != 0);
+				return true;
+			}
+			case 4: case 6:
+				c.cf = cnt <= bits ? ((a >> (bits - cnt)) & 1) != 0 : false;
+				r = cnt < bits ? ((a << cnt) & m) : 0;
+				c.of = ((r & s) != 0) != c.cf;
+				set_szp(c, r, sz);
+				return true;
+			case 5:
+				c.cf = cnt <= bits ? ((a >> (cnt - 1)) & 1) != 0 : false;
+				r = cnt < bits ? (a >> cnt) : 0;
+				c.of = (a & s) != 0;
+				set_szp(c, r, sz);
+				return true;
+			default: // 7 SAR
+			{
+				const int64_t v = static_cast<int64_t>(sext(a, sz));
+				c.cf = ((v >> (cnt - 1)) & 1) != 0;
+				r = static_cast<uint64_t>(v >> cnt) & m;
+				c.of = false;
+				set_szp(c, r, sz);
+				return true;
+			}
+			}
+		}
+
+		inline uint64_t imul(cpu& c, uint64_t a, uint64_t b, int sz)
+		{
+			const int64_t sa = static_cast<int64_t>(sext(a, sz)), sb = static_cast<int64_t>(sext(b, sz));
+			uint64_t r = 0;
+			bool ovf = false;
+			if (sz == 8)
+			{
+				int64_t hi = 0;
+				const int64_t lo = _mul128(sa, sb, &hi);
+				r = static_cast<uint64_t>(lo);
+				ovf = hi != (lo >> 63);
+			}
+			else
+			{
+				const int64_t full = sa * sb;
+				r = static_cast<uint64_t>(full) & size_mask(sz);
+				ovf = static_cast<int64_t>(sext(r, sz)) != full;
+			}
+			set_szp(c, r, sz);
+			c.cf = c.of = ovf;
+			return r;
+		}
+
+		inline bool cond(const cpu& c, int cc)
+		{
+			bool r = false;
+			switch (cc >> 1)
+			{
+			case 0: r = c.of; break;
+			case 1: r = c.cf; break;
+			case 2: r = c.zf; break;
+			case 3: r = c.cf || c.zf; break;
+			case 4: r = c.sf; break;
+			case 5: r = c.pf; break;
+			case 6: r = c.sf != c.of; break;
+			default: r = c.zf || (c.sf != c.of); break;
+			}
+			return (cc & 1) ? !r : r;
+		}
+
+		struct modrm_t
+		{
+			int reg = 0, rm = 0;  // reg includes REX.R, rm includes REX.B
+			bool mem = false;
+			bool rip = false;     // ea still needs + next rip
+			uint64_t ea = 0;
+		};
+
+		inline int decode_modrm(const cpu& c, const uint8_t* p, uint8_t rex, modrm_t& o)
+		{
+			const uint8_t m = p[0];
+			int n = 1;
+			const int mod = m >> 6;
+			o.reg = ((m >> 3) & 7) | ((rex & 4) ? 8 : 0);
+			o.rm = m & 7;
+			o.rip = false;
+			o.ea = 0;
+			if (mod == 3)
+			{
+				o.mem = false;
+				o.rm |= (rex & 1) ? 8 : 0;
+				return n;
+			}
+			o.mem = true;
+			if (o.rm == 4)
+			{
+				const uint8_t sib = p[n++];
+				const int index = ((sib >> 3) & 7) | ((rex & 2) ? 8 : 0);
+				const int base = (sib & 7) | ((rex & 1) ? 8 : 0);
+				if (index != 4) o.ea += c.r[index] << (sib >> 6);
+				if ((sib & 7) == 5 && mod == 0)
+				{
+					int32_t d; memcpy(&d, p + n, 4); n += 4;
+					o.ea += static_cast<uint64_t>(static_cast<int64_t>(d));
+				}
+				else
+					o.ea += c.r[base];
+			}
+			else if (o.rm == 5 && mod == 0)
+			{
+				int32_t d; memcpy(&d, p + n, 4); n += 4;
+				o.ea = static_cast<uint64_t>(static_cast<int64_t>(d));
+				o.rip = true;
+			}
+			else
+				o.ea = c.r[o.rm | ((rex & 1) ? 8 : 0)];
+
+			if (mod == 1) { o.ea += sext(p[n], 1); n += 1; }
+			else if (mod == 2) { int32_t d; memcpy(&d, p + n, 4); n += 4; o.ea += static_cast<uint64_t>(static_cast<int64_t>(d)); }
+			return n;
+		}
+
+		enum class step_t { next, done, fail };
+
+		inline step_t step(cpu& c, const char*& why)
+		{
+			uint8_t p[32];
+			if (!fetch_code(c.rip, p, sizeof(p))) { why = "code page unreadable"; return step_t::fail; }
+
+			int i = 0;
+			bool o16 = false;
+			for (; i < 8; i++)
+			{
+				const uint8_t b = p[i];
+				if (b == 0x66) { o16 = true; continue; }
+				// rep/repne (rep ret, pause) and the null segment overrides
+				if (b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x3E || b == 0x26 || b == 0x36) continue;
+				break;
+			}
+			uint8_t rex = 0;
+			if (p[i] >= 0x40 && p[i] <= 0x4F) rex = p[i++];
+			const bool R = rex != 0;
+			const int osz = (rex & 8) ? 8 : (o16 ? 2 : 4);
+			const uint8_t op = p[i++];
+
+			modrm_t mr{};
+			uint64_t next = 0;
+			auto modrm = [&] { i += decode_modrm(c, p + i, rex, mr); };
+			auto fin = [&] { next = c.rip + i; if (mr.rip) mr.ea += next; };
+			auto imm8 = [&]() -> uint64_t { return sext(p[i++], 1); };
+			auto imm32 = [&]() -> uint64_t { int32_t v; memcpy(&v, p + i, 4); i += 4; return static_cast<uint64_t>(static_cast<int64_t>(v)); };
+			auto immz = [&]() -> uint64_t
+			{
+				if (osz == 2) { uint16_t v; memcpy(&v, p + i, 2); i += 2; return v; }
+				return imm32();
+			};
+			auto rm_read = [&](int sz, uint64_t& v) -> bool
+			{
+				if (!mr.mem) { v = get_reg(c, mr.rm, sz, R); return true; }
+				return mem_read(c, mr.ea, sz, v);
+			};
+			auto rm_write = [&](int sz, uint64_t v) -> bool
+			{
+				if (!mr.mem) { set_reg(c, mr.rm, sz, R, v); return true; }
+				return mem_write(c, mr.ea, sz, v);
+			};
+			auto go = [&](uint64_t target) { c.rip = target; return step_t::next; };
+			auto fail = [&](const char* w) { why = w; return step_t::fail; };
+
+			// ALU r/m,r | r,r/m | acc,imm (ADD OR ADC SBB AND SUB XOR CMP)
+			if (op < 0x40 && (op & 7) < 6)
+			{
+				const int aop = op >> 3, form = op & 7;
+				if (form < 4)
+				{
+					const int sz = (form & 1) ? osz : 1;
+					modrm(); fin();
+					uint64_t a = 0, b = 0;
+					if (form < 2)
+					{
+						if (!rm_read(sz, a)) return fail("bad memory read");
+						b = get_reg(c, mr.reg, sz, R);
+						const uint64_t r = alu(c, aop, a, b, sz);
+						if (aop != 7 && !rm_write(sz, r)) return fail("write outside the private stack");
+					}
+					else
+					{
+						a = get_reg(c, mr.reg, sz, R);
+						if (!rm_read(sz, b)) return fail("bad memory read");
+						const uint64_t r = alu(c, aop, a, b, sz);
+						if (aop != 7) set_reg(c, mr.reg, sz, R, r);
+					}
+				}
+				else
+				{
+					const int sz = form == 4 ? 1 : osz;
+					const uint64_t b = form == 4 ? p[i++] : immz();
+					fin();
+					const uint64_t r = alu(c, aop, get_reg(c, RAX, sz, R), b, sz);
+					if (aop != 7) set_reg(c, RAX, sz, R, r);
+				}
+				return go(next);
+			}
+
+			if ((op >= 0x50 && op <= 0x5F) || op == 0x68 || op == 0x6A)
+				if (o16) return fail("16-bit push/pop");
+
+			if (op >= 0x50 && op <= 0x57)
+			{
+				fin();
+				if (!push(c, c.r[(op & 7) | ((rex & 1) << 3)])) return fail("stack overflow");
+				return go(next);
+			}
+			if (op >= 0x58 && op <= 0x5F)
+			{
+				fin();
+				uint64_t v = 0;
+				if (!pop(c, v)) return fail("stack underflow");
+				c.r[(op & 7) | ((rex & 1) << 3)] = v;
+				return go(next);
+			}
+
+			switch (op)
+			{
+			case 0x63: // movsxd
+			{
+				modrm(); fin();
+				uint64_t v = 0;
+				if (!rm_read(4, v)) return fail("bad memory read");
+				set_reg(c, mr.reg, osz, R, sext(v, 4));
+				return go(next);
+			}
+			case 0x68: case 0x6A: // push imm
+			{
+				const uint64_t v = op == 0x68 ? imm32() : imm8();
+				fin();
+				if (!push(c, v)) return fail("stack overflow");
+				return go(next);
+			}
+			case 0x69: case 0x6B: // imul r, r/m, imm
+			{
+				modrm();
+				const uint64_t b = op == 0x69 ? immz() : imm8();
+				fin();
+				uint64_t a = 0;
+				if (!rm_read(osz, a)) return fail("bad memory read");
+				set_reg(c, mr.reg, osz, R, imul(c, a, b, osz));
+				return go(next);
+			}
+			case 0x80: case 0x81: case 0x83: // group 1 r/m, imm
+			{
+				const int sz = op == 0x80 ? 1 : osz;
+				modrm();
+				const uint64_t b = op == 0x81 ? immz() : imm8();
+				fin();
+				uint64_t a = 0;
+				if (!rm_read(sz, a)) return fail("bad memory read");
+				const int aop = mr.reg & 7;
+				const uint64_t r = alu(c, aop, a, b, sz);
+				if (aop != 7 && !rm_write(sz, r)) return fail("write outside the private stack");
+				return go(next);
+			}
+			case 0x84: case 0x85: // test r/m, r
+			{
+				const int sz = op == 0x84 ? 1 : osz;
+				modrm(); fin();
+				uint64_t a = 0;
+				if (!rm_read(sz, a)) return fail("bad memory read");
+				alu(c, 4, a, get_reg(c, mr.reg, sz, R), sz);
+				return go(next);
+			}
+			case 0x86: case 0x87: // xchg r/m, r
+			{
+				const int sz = op == 0x86 ? 1 : osz;
+				modrm(); fin();
+				uint64_t a = 0;
+				if (!rm_read(sz, a)) return fail("bad memory read");
+				const uint64_t b = get_reg(c, mr.reg, sz, R);
+				if (!rm_write(sz, b)) return fail("write outside the private stack");
+				set_reg(c, mr.reg, sz, R, a);
+				return go(next);
+			}
+			case 0x88: case 0x89: // mov r/m, r
+			{
+				const int sz = op == 0x88 ? 1 : osz;
+				modrm(); fin();
+				if (!rm_write(sz, get_reg(c, mr.reg, sz, R))) return fail("write outside the private stack");
+				return go(next);
+			}
+			case 0x8A: case 0x8B: // mov r, r/m
+			{
+				const int sz = op == 0x8A ? 1 : osz;
+				modrm(); fin();
+				uint64_t v = 0;
+				if (!rm_read(sz, v)) return fail("bad memory read");
+				set_reg(c, mr.reg, sz, R, v);
+				return go(next);
+			}
+			case 0x8D: // lea
+			{
+				modrm(); fin();
+				if (!mr.mem) return fail("lea with a register operand");
+				set_reg(c, mr.reg, osz, R, mr.ea);
+				return go(next);
+			}
+			case 0x8F: // pop r/m
+			{
+				modrm(); fin();
+				uint64_t v = 0;
+				if (!pop(c, v)) return fail("stack underflow");
+				if (!rm_write(8, v)) return fail("write outside the private stack");
+				return go(next);
+			}
+			case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
+			{
+				fin();
+				const int idx = (op & 7) | ((rex & 1) << 3);
+				if (idx != RAX) // 0x90 without REX.B is nop
+				{
+					const uint64_t a = get_reg(c, RAX, osz, R), b = get_reg(c, idx, osz, R);
+					set_reg(c, RAX, osz, R, b);
+					set_reg(c, idx, osz, R, a);
+				}
+				return go(next);
+			}
+			case 0x98: // cbw/cwde/cdqe
+				fin();
+				set_reg(c, RAX, osz, R, sext(c.r[RAX], osz / 2));
+				return go(next);
+			case 0x99: // cwd/cdq/cqo
+				fin();
+				set_reg(c, RDX, osz, R, (get_reg(c, RAX, osz, R) & sign_bit(osz)) ? ~0ULL : 0);
+				return go(next);
+			case 0x9C: // pushfq
+			{
+				fin();
+				const uint64_t f = 2 | (c.cf ? 1 : 0) | (c.pf ? 4 : 0) | (c.zf ? 0x40 : 0) | (c.sf ? 0x80 : 0) | (c.of ? 0x800 : 0);
+				if (!push(c, f)) return fail("stack overflow");
+				return go(next);
+			}
+			case 0x9D: // popfq
+			{
+				fin();
+				uint64_t f = 0;
+				if (!pop(c, f)) return fail("stack underflow");
+				c.cf = f & 1; c.pf = (f & 4) != 0; c.zf = (f & 0x40) != 0; c.sf = (f & 0x80) != 0; c.of = (f & 0x800) != 0;
+				return go(next);
+			}
+			case 0xA8: case 0xA9: // test acc, imm
+			{
+				const int sz = op == 0xA8 ? 1 : osz;
+				const uint64_t b = op == 0xA8 ? p[i++] : immz();
+				fin();
+				alu(c, 4, get_reg(c, RAX, sz, R), b, sz);
+				return go(next);
+			}
+			case 0xC0: case 0xC1: case 0xD0: case 0xD1: case 0xD2: case 0xD3: // group 2
+			{
+				const int sz = (op & 1) ? osz : 1;
+				modrm();
+				const unsigned cnt = op <= 0xC1 ? p[i++] : (op <= 0xD1 ? 1u : static_cast<unsigned>(c.r[RCX] & 0xFF));
+				fin();
+				uint64_t a = 0, r = 0;
+				if (!rm_read(sz, a)) return fail("bad memory read");
+				if (!shift(c, mr.reg & 7, a, cnt, sz, r)) return fail("rcl/rcr");
+				if (!rm_write(sz, r)) return fail("write outside the private stack");
+				return go(next);
+			}
+			case 0xC2: case 0xC3: // ret
+			{
+				uint16_t extra = 0;
+				if (op == 0xC2) memcpy(&extra, p + i, 2);
+				uint64_t t = 0;
+				if (!pop(c, t)) return fail("stack underflow");
+				c.r[RSP] += extra;
+				if (t == kRetSentinel) return step_t::done;
+				return go(t);
+			}
+			case 0xC6: case 0xC7: // mov r/m, imm
+			{
+				const int sz = op == 0xC6 ? 1 : osz;
+				modrm();
+				const uint64_t v = op == 0xC6 ? p[i++] : immz();
+				fin();
+				if (!rm_write(sz, v)) return fail("write outside the private stack");
+				return go(next);
+			}
+			case 0xC9: // leave
+			{
+				fin();
+				c.r[RSP] = c.r[RBP];
+				uint64_t v = 0;
+				if (!pop(c, v)) return fail("stack underflow");
+				c.r[RBP] = v;
+				return go(next);
+			}
+			case 0xE8: // call rel32
+			{
+				const uint64_t d = imm32();
+				fin();
+				if (!push(c, next)) return fail("stack overflow");
+				return go(next + d);
+			}
+			case 0xE9: { const uint64_t d = imm32(); fin(); return go(next + d); }
+			case 0xEB: { const uint64_t d = imm8(); fin(); return go(next + d); }
+			case 0xF5: fin(); c.cf = !c.cf; return go(next);
+			case 0xF8: fin(); c.cf = false; return go(next);
+			case 0xF9: fin(); c.cf = true; return go(next);
+			case 0xFC: case 0xFD: fin(); return go(next); // cld/std: no string ops supported
+			case 0xF6: case 0xF7: // group 3
+			{
+				const int sz = op == 0xF6 ? 1 : osz;
+				modrm();
+				const int sub = mr.reg & 7;
+				uint64_t b = 0;
+				if (sub < 2) b = op == 0xF6 ? p[i++] : immz();
+				fin();
+				uint64_t a = 0;
+				if (!rm_read(sz, a)) return fail("bad memory read");
+				switch (sub)
+				{
+				case 0: case 1: alu(c, 4, a, b, sz); return go(next);
+				case 2: if (!rm_write(sz, ~a)) return fail("write outside the private stack"); return go(next);
+				case 3:
+				{
+					const uint64_t r = alu(c, 5, 0, a, sz);
+					if (!rm_write(sz, r)) return fail("write outside the private stack");
+					return go(next);
+				}
+				default: return fail("mul/div");
+				}
+			}
+			case 0xFE: case 0xFF: // group 4/5
+			{
+				const int sz = op == 0xFE ? 1 : osz;
+				modrm(); fin();
+				const int sub = mr.reg & 7;
+				if (sub <= 1)
+				{
+					uint64_t a = 0;
+					if (!rm_read(sz, a)) return fail("bad memory read");
+					const bool keepCf = c.cf;
+					const uint64_t r = alu(c, sub == 0 ? 0 : 5, a, 1, sz);
+					c.cf = keepCf;
+					if (!rm_write(sz, r)) return fail("write outside the private stack");
+					return go(next);
+				}
+				if (op == 0xFF && (sub == 2 || sub == 4 || sub == 6))
+				{
+					uint64_t t = 0;
+					if (!rm_read(8, t)) return fail("bad memory read");
+					if (sub == 4) return go(t);
+					if (sub == 2 && !push(c, next)) return fail("stack overflow");
+					if (sub == 6) { if (!push(c, t)) return fail("stack overflow"); return go(next); }
+					return go(t);
+				}
+				return fail("unsupported FE/FF form");
+			}
+			case 0x0F:
+			{
+				const uint8_t op2 = p[i++];
+				if (op2 == 0x1F) { modrm(); fin(); return go(next); } // multi-byte nop
+				if (op2 >= 0x40 && op2 <= 0x4F) // cmovcc
+				{
+					modrm(); fin();
+					uint64_t v = 0;
+					if (!rm_read(osz, v)) return fail("bad memory read");
+					set_reg(c, mr.reg, osz, R, cond(c, op2 & 15) ? v : get_reg(c, mr.reg, osz, R));
+					return go(next);
+				}
+				if (op2 >= 0x80 && op2 <= 0x8F) // jcc rel32
+				{
+					const uint64_t d = imm32();
+					fin();
+					return go(cond(c, op2 & 15) ? next + d : next);
+				}
+				if (op2 >= 0x90 && op2 <= 0x9F) // setcc
+				{
+					modrm(); fin();
+					if (!rm_write(1, cond(c, op2 & 15) ? 1 : 0)) return fail("write outside the private stack");
+					return go(next);
+				}
+				if (op2 == 0xAF) // imul r, r/m
+				{
+					modrm(); fin();
+					uint64_t b = 0;
+					if (!rm_read(osz, b)) return fail("bad memory read");
+					set_reg(c, mr.reg, osz, R, imul(c, get_reg(c, mr.reg, osz, R), b, osz));
+					return go(next);
+				}
+				if (op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF) // movzx/movsx
+				{
+					const int ssz = (op2 & 1) ? 2 : 1;
+					modrm(); fin();
+					uint64_t v = 0;
+					if (!rm_read(ssz, v)) return fail("bad memory read");
+					set_reg(c, mr.reg, osz, R, op2 >= 0xBE ? sext(v, ssz) : v);
+					return go(next);
+				}
+				if (op2 >= 0xC8 && op2 <= 0xCF) // bswap
+				{
+					fin();
+					const int idx = (op2 & 7) | ((rex & 1) << 3);
+					if (osz == 8) c.r[idx] = _byteswap_uint64(c.r[idx]);
+					else c.r[idx] = _byteswap_ulong(static_cast<unsigned long>(c.r[idx]));
+					return go(next);
+				}
+				return fail("unsupported 0F opcode");
+			}
+			default:
+				break;
+			}
+
+			if (op >= 0x70 && op <= 0x7F) // jcc rel8
+			{
+				const uint64_t d = imm8();
+				fin();
+				return go(cond(c, op & 15) ? next + d : next);
+			}
+			if (op >= 0xB0 && op <= 0xB7) // mov r8, imm8
+			{
+				const uint64_t v = p[i++];
+				fin();
+				set_reg(c, (op & 7) | ((rex & 1) << 3), 1, R, v);
+				return go(next);
+			}
+			if (op >= 0xB8 && op <= 0xBF) // mov r, imm32/imm64
+			{
+				uint64_t v = 0;
+				if (osz == 8) { memcpy(&v, p + i, 8); i += 8; }
+				else v = immz();
+				fin();
+				set_reg(c, (op & 7) | ((rex & 1) << 3), osz, R, v);
+				return go(next);
+			}
+			return fail(op == 0xCC ? "int3" : "unsupported opcode");
+		}
+
+		struct result_t
+		{
+			bool ok = false;
+			uint64_t value = 0;
+			int steps = 0;
+			uint64_t failRip = 0;
+			const char* why = nullptr;
+			uint8_t failBytes[16]{};
+		};
+
+		// Runs fn(rcx = key, rdx = enc) and returns rax. If 'trace' is set it
+		// receives one "address: bytes" line per executed instruction.
+		inline result_t run(uint64_t fn, uint64_t key, uint64_t enc, std::vector<std::string>* trace = nullptr)
+		{
+			result_t res{};
+			if (!fn) { res.why = "no stub address"; return res; }
+
+			static thread_local cpu c;
+			for (auto& r : c.r) r = 0;
+			c.cf = c.pf = c.zf = c.sf = c.of = false;
+			c.r[RCX] = key;
+			c.r[RDX] = enc;
+			c.r[RSP] = kStackBase + kStackSize - 0x100; // room above for home space
+			push(c, kRetSentinel);
+			c.rip = fn;
+
+			for (int n = 0; n < kMaxSteps; n++)
+			{
+				const uint64_t at = c.rip;
+				if (trace)
+				{
+					uint8_t b[12];
+					fetch_code(at, b, sizeof(b));
+					char line[128];
+					int k = snprintf(line, sizeof(line), "%016llX:", static_cast<unsigned long long>(at));
+					for (const uint8_t x : b)
+						k += snprintf(line + k, sizeof(line) - k, " %02X", x);
+					trace->emplace_back(line);
+				}
+				const char* why = nullptr;
+				const step_t s = step(c, why);
+				if (s == step_t::done)
+				{
+					res.ok = true;
+					res.value = c.r[RAX];
+					res.steps = n + 1;
+					return res;
+				}
+				if (s == step_t::fail)
+				{
+					res.why = why ? why : "unknown";
+					res.failRip = at;
+					res.steps = n;
+					fetch_code(at, res.failBytes, sizeof(res.failBytes));
+					return res;
+				}
+			}
+			res.why = "step limit reached";
+			res.failRip = c.rip;
+			res.steps = kMaxSteps;
+			return res;
+		}
+
+		inline std::string describe(const result_t& r)
+		{
+			char buf[256];
+			int k = snprintf(buf, sizeof(buf), "%s at 0x%016llX after %d steps, bytes:",
+				r.why ? r.why : "ok", static_cast<unsigned long long>(r.failRip), r.steps);
+			for (const uint8_t x : r.failBytes)
+				k += snprintf(buf + k, sizeof(buf) - k, " %02X", x);
+			return buf;
+		}
+
+		// One warning per key so a broken stub does not flood the log.
+		inline void log_failure_once(const result_t& r, uint32_t key)
+		{
+			static std::mutex m;
+			static std::unordered_set<uint32_t> seen;
+			{
+				std::lock_guard<std::mutex> g(m);
+				if (!seen.insert(key).second) return;
+			}
+			windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "PUBGCRYPT",
+				"Xenuine emulation failed for key 0x%X: %s", key, describe(r).c_str());
+		}
+	}
+
+	// Cached stub address, resolved once by EngineCore.
+	inline uint64_t g_decrypt_stub = 0;
+
+	// Locates the decrypt stub from OFFSET_XENUINE_DECRYPT (base + RVA) and
+	// drops code pages cached for a previous stub.
+	inline uint64_t read_decrypt_stub(uint64_t offsetAddress)
+	{
+		if (!offsetAddress) return 0;
+		xe::reset_code_cache();
+		return Memory::read<uint64_t>(offsetAddress);
+	}
+
+	// Game image size from its PE header; 0 if the header is unreadable or
+	// scrubbed.
+	inline uint64_t game_image_size(uint64_t base)
+	{
+		if (!base) return 0;
+		const auto lfanew = Memory::read<uint32_t>(base + 0x3C);
+		if (!lfanew || lfanew > 0x1000) return 0;
+		if (Memory::read<uint32_t>(base + lfanew) != 0x4550) return 0; // "PE\0\0"
+		const auto size = Memory::read<uint32_t>(base + lfanew + 0x50);
+		if (size < 0x100000 || size > 0x40000000) return 0;
+		return size;
+	}
+
+	// The generated decrypt stub has always been a runtime allocation outside
+	// the image (2026-09, -10 and -12-09 dumps: 0x7FF4...). Until the
+	// protector initializes it, the slot points at a bootstrap function inside
+	// the image (2026-12-13 live: RVA 0x1C1AB7B0, seg013, ignores rcx/rdx).
+	// Returns true when the slot still holds that in-image pointer.
+	inline bool stub_is_uninitialized(uint64_t stub, uint64_t base, uint64_t imageSize)
+	{
+		if (!stub || !base) return false;
+		const uint64_t size = imageSize ? imageSize : 0x1DC54000; // 12/9 SizeOfImage
+		return stub >= base && stub < base + size;
+	}
+
+	// What the game's `call [slot]` returns for (key, enc). False if the stub
+	// could not be emulated (logged once per key).
+	inline bool xe_call(uint64_t stub, uint32_t key, uint64_t enc, uint64_t& out)
+	{
+		const auto r = xe::run(stub, key, enc);
+		if (!r.ok)
+		{
+			xe::log_failure_once(r, key);
+			return false;
+		}
+		out = r.value;
+		return true;
+	}
+
+	// Default-key decrypt (GObjects global, object items, GNames chunk/entry
+	// slots, every plain TEncryptedObjectPtr field): the live stub, emulated.
+	// Falls back to the transcribed block only if there is no stub yet or the
+	// emulation fails (logged once).
+	inline uint64_t decrypt_default(uint64_t enc)
+	{
+		uint64_t v = 0;
+		if (g_decrypt_stub && xe_call(g_decrypt_stub, XeKey_Default, enc, v))
+			return v;
+		return decrypt_default_static(enc);
+	}
+
+	// Per-key pointer decrypt with heap validation. Emulated stub first (same
+	// order as PUBGEE PtrWithKey: decrypt first, raw only as the fallback),
+	// then the default key, then the raw value.
+	inline uint64_t decrypt_ptr_keyed(uint64_t stub, uint32_t key, uint64_t raw)
+	{
+		if (!raw) return 0;
+		uint64_t v = 0;
+		if (xe_call(stub, key, raw, v) && is_heap_object(v))
+			return v;
+		v = decrypt_default(raw);
+		if (is_heap_object(v)) return v;
+		return is_heap_object(raw) ? raw : 0;
+	}
 	// Encrypted TEncryptedObjectPtr field. Decrypt first (PUBGEE Xenuine::Ptr
 	// order), keep the raw value if it already is a live pointer. Returns 0
 	// when neither is a heap object.
@@ -271,441 +1216,5 @@ namespace pubg
 		if (is_heap_object(raw)) return raw;
 		const uint64_t dec = decrypt_default(raw);
 		return is_heap_object(dec) ? dec : 0;
-	}
-
-	// ------------------------------------------------------------------
-	// Xenuine globals
-	// ------------------------------------------------------------------
-	inline constexpr uint32_t XeKey_Default      = 0x483ECE5B;
-	inline constexpr uint32_t XeKey_UWorld       = 0x483ECE8B;
-	inline constexpr uint32_t XeKey_GNames       = 0x483ECEAF;
-	inline constexpr uint32_t XeKey_GNamesData   = 0x483ECED8;
-	inline constexpr uint32_t XeKey_GNamesChunks = 0x483ECEF4;
-	inline constexpr uint32_t XeKey_GNamesEntry  = 0x483ECE43;
-	inline constexpr uint32_t XeKey_GNamesHeader = 0x483ECEC7;
-
-	// ------------------------------------------------------------------
-	// Key-dispatched stub replay
-	//
-	// The decrypt slot (OFFSET_XENUINE_DECRYPT) holds a pointer to a stub that
-	// dispatches on ecx and applies one XOR/ADD/SUB/ROL block per key. The
-	// stub is read out of the game and walked once per key; the resulting op
-	// list is replayed locally, which avoids needing a code-call path.
-	//
-	// If the walk fails (new stub shape, unmapped slot) the caller falls back
-	// to the hardcoded default-key block, which is the only one transcribed
-	// from the 2026-12-09 image.
-	// ------------------------------------------------------------------
-	struct op
-	{
-		enum type_t : uint8_t { XOR, ADD, SUB, ROL8, ROR8, ROL64, ROR64 };
-		type_t type = XOR;
-		uint64_t val = 0;
-	};
-
-	struct op_list
-	{
-		std::vector<op> ops{};
-		bool valid = false;
-		bool hardcoded = false;
-	};
-
-	inline void apply_ops(const op_list& list, uint64_t& v)
-	{
-		for (const auto& o : list.ops)
-		{
-			switch (o.type)
-			{
-			case op::XOR:   v ^= o.val; break;
-			case op::ADD:   v += o.val; break;
-			case op::SUB:   v -= o.val; break;
-			case op::ROL8:  v = (v & ~0xFFULL) | rol8(static_cast<uint8_t>(v), static_cast<int>(o.val)); break;
-			case op::ROR8:  v = (v & ~0xFFULL) | ror8(static_cast<uint8_t>(v), static_cast<int>(o.val)); break;
-			case op::ROL64: v = rol64(v, static_cast<int>(o.val & 63)); break;
-			case op::ROR64: v = ror64(v, static_cast<int>(o.val & 63)); break;
-			}
-		}
-	}
-
-	// Walks the dispatch chain at 'stub' and collects the block that runs for
-	// 'key'. Returns false when an instruction shape is not understood.
-	inline bool extract_ops(uint64_t stub, uint32_t key, op_list& out)
-	{
-		out.ops.clear();
-		out.valid = false;
-		if (!stub) return false;
-
-		constexpr int kRead = 512;
-		uint8_t code[kRead] = {};
-		Memory::read(reinterpret_cast<void*>(stub), code, kRead);
-		if (!code[0]) return false;
-
-		intptr_t ip = 0;
-		uint64_t rax = 0;
-		int steps = 0;
-
-		auto u32 = [&](intptr_t at) { uint32_t v; memcpy(&v, code + at, 4); return v; };
-		auto s32 = [&](intptr_t at) { int32_t v; memcpy(&v, code + at, 4); return v; };
-		auto take_branch = [&](intptr_t next, intptr_t target, bool cond) {
-			ip = cond ? next : target;
-		};
-
-		while (ip >= 0 && ip < kRead - 8 && ++steps < 512)
-		{
-			const uint8_t* p = code + ip;
-
-			if (p[0] == 0xC3) { out.valid = !out.ops.empty(); return out.valid; }
-
-			// LEA RAX, [RIP+disp32]
-			if (p[0] == 0x48 && p[1] == 0x8D && p[2] == 0x05)
-			{
-				rax = stub + static_cast<uint64_t>(ip + 7 + s32(ip + 3));
-				ip += 7;
-				continue;
-			}
-			// SUB RCX, RAX
-			if (p[0] == 0x48 && p[1] == 0x29 && p[2] == 0xC1)
-			{
-				out.ops.push_back({ op::SUB, rax });
-				ip += 3;
-				continue;
-			}
-			// XOR/ADD/SUB RCX, imm32
-			if (p[0] == 0x48 && p[1] == 0x81)
-			{
-				const uint64_t imm = static_cast<uint64_t>(static_cast<int64_t>(s32(ip + 3)));
-				if (p[2] == 0xF1) { out.ops.push_back({ op::XOR, imm }); ip += 7; continue; }
-				if (p[2] == 0xC1) { out.ops.push_back({ op::ADD, imm }); ip += 7; continue; }
-				if (p[2] == 0xE9) { out.ops.push_back({ op::SUB, imm }); ip += 7; continue; }
-			}
-			// ROL/ROR RCX, imm8
-			if (p[0] == 0x48 && p[1] == 0xC1)
-			{
-				if (p[2] == 0xC1) { out.ops.push_back({ op::ROL64, p[3] }); ip += 4; continue; }
-				if (p[2] == 0xC9) { out.ops.push_back({ op::ROR64, p[3] }); ip += 4; continue; }
-			}
-			// ROL/ROR CL, imm8
-			if (p[0] == 0xC0)
-			{
-				if (p[1] == 0xC1) { out.ops.push_back({ op::ROL8, p[2] }); ip += 3; continue; }
-				if (p[1] == 0xC9) { out.ops.push_back({ op::ROR8, p[2] }); ip += 3; continue; }
-			}
-			// MOV RAX, RCX / MOV RAX, RDX / MOV RDX, RCX
-			// (RAX is only modelled as the LEA result, so MOV RAX, RCX falls
-			//  back to 0; no current block does that before a SUB RCX, RAX)
-			if (p[0] == 0x48 && p[1] == 0x8B && (p[2] == 0xC1 || p[2] == 0xC2)) { if (p[2] == 0xC1) rax = 0; ip += 3; continue; }
-			if (p[0] == 0x48 && p[1] == 0x8B && p[2] == 0xD1) { ip += 3; continue; }
-			// MOV RAX, <imm64>
-			if (p[0] == 0x48 && p[1] == 0xB8) { memcpy(&rax, p + 2, 8); ip += 10; continue; }
-			// NOPs / stack frame noise
-			if (p[0] == 0x90 || p[0] == 0xCC) { ip += 1; continue; }
-			if (p[0] == 0x48 && p[1] == 0x83 && p[2] == 0xEC) { ip += 4; continue; }
-			if (p[0] == 0x48 && p[1] == 0x83 && p[2] == 0xC4) { ip += 4; continue; }
-
-			// CMP ECX, imm32  -> dispatch
-			if (p[0] == 0x81 && p[1] == 0xF9)
-			{
-				const uint32_t imm = u32(ip + 2);
-				intptr_t after = ip + 6;
-				if (code[after] == 0x75) { take_branch(after + 2, after + 2 + static_cast<int8_t>(code[after + 1]), imm == key); continue; }
-				if (code[after] == 0x74) { take_branch(after + 2, after + 2 + static_cast<int8_t>(code[after + 1]), imm != key); continue; }
-				if (code[after] == 0x0F && (code[after + 1] == 0x85 || code[after + 1] == 0x84))
-				{
-					const int32_t rel = s32(after + 2);
-					const bool je = code[after + 1] == 0x84;
-					take_branch(after + 6, after + 6 + rel, je ? (imm == key) : (imm != key));
-					continue;
-				}
-				ip = after;
-				continue;
-			}
-			// CMP ECX, imm8 -> dispatch
-			if (p[0] == 0x83 && p[1] == 0xF9)
-			{
-				const uint8_t imm = p[2];
-				intptr_t after = ip + 3;
-				if (code[after] == 0x75) { take_branch(after + 2, after + 2 + static_cast<int8_t>(code[after + 1]), imm == key); continue; }
-				if (code[after] == 0x74) { take_branch(after + 2, after + 2 + static_cast<int8_t>(code[after + 1]), imm != key); continue; }
-				if (code[after] == 0x0F && (code[after + 1] == 0x85 || code[after + 1] == 0x84))
-				{
-					const int32_t rel = s32(after + 2);
-					const bool je = code[after + 1] == 0x84;
-					take_branch(after + 6, after + 6 + rel, je ? (imm == key) : (imm != key));
-					continue;
-				}
-				ip = after;
-				continue;
-			}
-			// JMP rel8 / rel32
-			if (p[0] == 0xEB) { ip = ip + 2 + static_cast<int8_t>(p[1]); continue; }
-			if (p[0] == 0xE9) { ip = ip + 5 + s32(ip + 1); continue; }
-
-			// Unknown instruction
-			return false;
-		}
-		return false;
-	}
-
-	struct key_cache_entry
-	{
-		bool tried = false;
-		op_list list{};
-	};
-
-	inline std::unordered_map<uint32_t, key_cache_entry>& key_cache()
-	{
-		static std::unordered_map<uint32_t, key_cache_entry> cache;
-		return cache;
-	}
-
-	// Returns the op list for a key. Prefers the live stub; falls back to the
-	// transcribed default block for every key (the default key is the only
-	// block that is known offline).
-	inline const op_list& ops_for_key(uint64_t stub, uint32_t key)
-	{
-		auto& entry = key_cache()[key];
-		if (entry.tried) return entry.list;
-		entry.tried = true;
-
-		if (extract_ops(stub, key, entry.list) && entry.list.valid)
-			return entry.list;
-
-		entry.list.ops.clear();
-		entry.list.valid = true;
-		entry.list.hardcoded = true;
-		entry.list.ops.push_back({ op::XOR, 0x73C954EFULL });
-		entry.list.ops.push_back({ op::ROL8, 5 });
-		entry.list.ops.push_back({ op::XOR, 0x2859D8A9ULL });
-		entry.list.ops.push_back({ op::ROL8, 6 });
-
-		windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "PUBGCRYPT",
-			"Stub walk failed for key 0x%X, using the hardcoded default block", key);
-		return entry.list;
-	}
-
-	inline uint64_t decrypt_keyed(uint64_t stub, uint32_t key, uint64_t enc)
-	{
-		if (!stub) return 0;
-		uint64_t v = enc;
-		apply_ops(ops_for_key(stub, key), v);
-		return v;
-	}
-
-	// ------------------------------------------------------------------
-	// Local shellcode call (external equivalent of PUBGEE's
-	// iwc::ipc_call(stub, key, enc)).
-	//
-	// WEC is read/write only, so the stub is executed in this process at the
-	// game's own VA as fn(rcx = key, rdx = enc). Nothing is copied up front:
-	// the stub branches far outside its own page (2026-12-13: a jump ~11 MB
-	// away), so game pages are mirrored on demand. A vectored handler, armed
-	// only while this thread is inside the stub, catches the fault on an
-	// unmapped page, reads that page from the game, commits it here at the
-	// same VA and resumes. RIP-relative LEAs and data reads therefore see the
-	// same addresses they see in-game.
-	//
-	// If a page cannot be mirrored, the handler restores the context captured
-	// right before the call (no unwinding through the stub's frames, which
-	// have no unwind info here) and the caller falls back to the emulator.
-	// ------------------------------------------------------------------
-	struct local_stub_t
-	{
-		uint64_t fn = 0;          // stub entry, same VA as in the game
-		uint64_t lo = 0, hi = 0;  // range the handler may mirror
-		uint32_t pagesMapped = 0;
-		bool ready = false;
-		PVOID veh = nullptr;
-		std::unordered_set<uint64_t> reservations{}; // 64 KB regions we reserved
-	};
-	inline local_stub_t g_local_stub{};
-
-	inline constexpr uint32_t kMaxMirroredPages = 4096;
-	inline thread_local bool t_in_stub = false;
-	inline thread_local volatile bool t_stub_faulted = false;
-	inline thread_local CONTEXT t_stub_ctx{};
-
-	using xe_fn_t = uint64_t(__fastcall*)(uint64_t key, uint64_t enc);
-
-	inline bool mirror_game_page(uint64_t addr, bool exec)
-	{
-		const uint64_t page = addr & ~0xFFFULL;
-		if (page < g_local_stub.lo || page >= g_local_stub.hi) return false;
-		if (g_local_stub.pagesMapped >= kMaxMirroredPages) return false;
-
-		MEMORY_BASIC_INFORMATION mbi{};
-		if (!VirtualQuery(reinterpret_cast<void*>(page), &mbi, sizeof(mbi))) return false;
-		if (mbi.State == MEM_COMMIT) return false; // a real fault on memory we (or someone) own
-		const uint64_t region = page & ~0xFFFFULL;
-		if (mbi.State == MEM_FREE)
-		{
-			if (!VirtualAlloc(reinterpret_cast<void*>(region), 0x10000, MEM_RESERVE, PAGE_NOACCESS))
-				return false;
-			g_local_stub.reservations.insert(region);
-		}
-		else if (!g_local_stub.reservations.count(reinterpret_cast<uint64_t>(mbi.AllocationBase)))
-		{
-			return false; // reserved by something else in this process
-		}
-
-		alignas(16) uint8_t buf[0x1000];
-		memset(buf, 0, sizeof(buf));
-		Memory::read(reinterpret_cast<void*>(page), buf, sizeof(buf));
-		if (exec)
-		{
-			bool any = false;
-			for (const uint8_t b : buf) { if (b) { any = true; break; } }
-			if (!any) return false; // unreadable in the game too
-		}
-
-		void* mem = VirtualAlloc(reinterpret_cast<void*>(page), 0x1000, MEM_COMMIT, PAGE_READWRITE);
-		if (mem != reinterpret_cast<void*>(page)) return false;
-		memcpy(mem, buf, sizeof(buf));
-		DWORD old = 0;
-		VirtualProtect(mem, 0x1000, PAGE_EXECUTE_READWRITE, &old);
-		FlushInstructionCache(GetCurrentProcess(), mem, 0x1000);
-		g_local_stub.pagesMapped++;
-		return true;
-	}
-
-	inline LONG CALLBACK stub_veh(PEXCEPTION_POINTERS ep)
-	{
-		if (!t_in_stub) return EXCEPTION_CONTINUE_SEARCH;
-		const auto* er = ep->ExceptionRecord;
-		if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2
-			&& mirror_game_page(er->ExceptionInformation[1], er->ExceptionInformation[0] == 8))
-			return EXCEPTION_CONTINUE_EXECUTION;
-
-		// Abort the call: resume right after RtlCaptureContext in
-		// call_local_stub_guarded with the faulted flag set.
-		t_in_stub = false;
-		t_stub_faulted = true;
-		CONTEXT* c = ep->ContextRecord;
-		const CONTEXT& s = t_stub_ctx;
-		c->Rip = s.Rip; c->Rsp = s.Rsp; c->Rbp = s.Rbp; c->Rbx = s.Rbx;
-		c->Rsi = s.Rsi; c->Rdi = s.Rdi; c->R12 = s.R12; c->R13 = s.R13;
-		c->R14 = s.R14; c->R15 = s.R15; c->EFlags = s.EFlags;
-		c->Xmm6 = s.Xmm6;   c->Xmm7 = s.Xmm7;   c->Xmm8 = s.Xmm8;   c->Xmm9 = s.Xmm9;
-		c->Xmm10 = s.Xmm10; c->Xmm11 = s.Xmm11; c->Xmm12 = s.Xmm12; c->Xmm13 = s.Xmm13;
-		c->Xmm14 = s.Xmm14; c->Xmm15 = s.Xmm15;
-		return EXCEPTION_CONTINUE_EXECUTION;
-	}
-
-	__declspec(noinline) inline bool call_local_stub_guarded(uint64_t fn, uint64_t key, uint64_t enc, uint64_t* out)
-	{
-		t_stub_faulted = false;
-		RtlCaptureContext(&t_stub_ctx);
-		if (t_stub_faulted)
-		{
-			t_in_stub = false;
-			return false;
-		}
-		t_in_stub = true;
-		const uint64_t r = reinterpret_cast<xe_fn_t>(fn)(key, enc);
-		t_in_stub = false;
-		*out = r;
-		return true;
-	}
-
-	// Game image size from its PE header; a generous default if the header
-	// is unreadable or scrubbed.
-	inline uint64_t game_image_size(uint64_t base)
-	{
-		constexpr uint64_t kDefault = 0x20000000;
-		if (!base) return kDefault;
-		const auto lfanew = Memory::read<uint32_t>(base + 0x3C);
-		if (!lfanew || lfanew > 0x1000) return kDefault;
-		const auto size = Memory::read<uint32_t>(base + lfanew + 0x50);
-		if (size < 0x100000 || size > 0x40000000) return kDefault;
-		return size;
-	}
-
-	inline bool map_local_stub(uint64_t stub)
-	{
-		if (g_local_stub.ready && g_local_stub.fn == stub) return true;
-		if (!stub || stub < 0x10000) return false;
-
-		MEMORY_BASIC_INFORMATION mbi{};
-		if (!VirtualQuery(reinterpret_cast<void*>(stub), &mbi, sizeof(mbi)) || mbi.State != MEM_FREE)
-		{
-			windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "PUBGCRYPT",
-				"Stub VA 0x%p is already in use in this process; cannot mirror it.", reinterpret_cast<void*>(stub));
-			return false;
-		}
-
-		// Mirrorable range: the game image plus +-64 MB around the stub (the
-		// stub may live in an AC allocation outside the image).
-		const uint64_t base = Memory::getBaseAddress();
-		const uint64_t imgEnd = base + game_image_size(base);
-		constexpr uint64_t kAround = 0x4000000;
-		const uint64_t sLo = stub > kAround ? stub - kAround : 0x10000;
-		const uint64_t sHi = stub + kAround;
-		g_local_stub.lo = base ? (std::min)(base, sLo) : sLo;
-		g_local_stub.hi = (std::max)(imgEnd, sHi);
-
-		if (!g_local_stub.veh)
-			g_local_stub.veh = AddVectoredExceptionHandler(1, stub_veh);
-		if (!g_local_stub.veh) return false;
-
-		g_local_stub.fn = stub;
-		g_local_stub.ready = true;
-		windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_INFO, "PUBGCRYPT",
-			"Xenuine stub will run in-process at its game VA 0x%p (mirror range 0x%llX-0x%llX)",
-			reinterpret_cast<void*>(stub), g_local_stub.lo, g_local_stub.hi);
-		return true;
-	}
-
-	// Returns false if the local stub is not ready or the call faulted.
-	inline bool call_local_stub(uint32_t key, uint64_t enc, uint64_t& out)
-	{
-		if (!g_local_stub.ready) return false;
-		return call_local_stub_guarded(g_local_stub.fn, key, enc, &out);
-	}
-	// Per-key pointer decrypt with heap validation. Tries the walked block
-	// first, then the transcribed default block (the walk is unverified), then
-	// the raw value.
-	inline uint64_t decrypt_ptr_keyed(uint64_t stub, uint32_t key, uint64_t raw)
-	{
-		if (!raw) return 0;
-
-		// Same as PUBGEE PtrWithKey: decrypt first, raw only as the fallback.
-		uint64_t called = 0;
-		if (call_local_stub(key, raw, called) && is_heap_object(called))
-			return called;
-		if (!stub) return is_heap_object(raw) ? raw : 0;
-
-		const op_list& walked = ops_for_key(stub, key);
-		uint64_t v = raw;
-		apply_ops(walked, v);
-		if (is_heap_object(v)) return v;
-
-		if (!walked.hardcoded)
-		{
-			static const op_list fallback = []
-			{
-				op_list l;
-				l.valid = true;
-				l.hardcoded = true;
-				l.ops.push_back({ op::XOR, 0x73C954EFULL });
-				l.ops.push_back({ op::ROL8, 5 });
-				l.ops.push_back({ op::XOR, 0x2859D8A9ULL });
-				l.ops.push_back({ op::ROL8, 6 });
-				return l;
-			}();
-			v = raw;
-			apply_ops(fallback, v);
-			if (is_heap_object(v)) return v;
-		}
-		return is_heap_object(raw) ? raw : 0;
-	}
-
-	// Cached stub address, resolved once by EngineCore.
-	inline uint64_t g_decrypt_stub = 0;
-
-	// Locates the decrypt stub from OFFSET_XENUINE_DECRYPT (base + RVA).
-	inline uint64_t read_decrypt_stub(uint64_t offsetAddress)
-	{
-		if (!offsetAddress) return 0;
-		const uint64_t stub = Memory::read<uint64_t>(offsetAddress);
-		return stub;
 	}
 }
