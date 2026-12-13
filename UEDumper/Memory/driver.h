@@ -410,20 +410,38 @@ uint64_t _getBaseAddress(const wchar_t* processName, int& pid)
             return false;
         }
 
-        // Iterate through the list of processes to find the one with the given filename
+        // Collect every process with the given filename. Some games run the same
+        // exe twice: PUBG's TslGame.exe is a ~30 MB launcher stub that spawns the
+        // real TslGame.exe as its child. The stub maps the same image but never
+        // initializes the engine (GNames stays 0, the Xenuine slot keeps its
+        // bootstrap), so prefer a match whose parent is also a match.
         PROCESSENTRY32 pe32 = { sizeof(PROCESSENTRY32) };
         if (!Process32First(hProcess, &pe32)) {
             CloseHandle(hProcess);
             return false;
         }
-        while (Process32Next(hProcess, &pe32)) {
-            if (wcscmp(pe32.szExeFile, processName) == 0) {
-                pid = pe32.th32ProcessID;
-                break;
-            }
-        }
+        std::vector<std::pair<DWORD, DWORD>> matches; // pid, parent pid
+        do {
+            if (wcscmp(pe32.szExeFile, processName) == 0)
+                matches.emplace_back(pe32.th32ProcessID, pe32.th32ParentProcessID);
+        } while (Process32Next(hProcess, &pe32));
 
         CloseHandle(hProcess);
+
+        for (const auto& [candidate, parent] : matches) {
+            for (const auto& other : matches) {
+                if (other.first == parent) {
+                    pid = static_cast<int>(candidate);
+                    break;
+                }
+            }
+            if (pid) break;
+        }
+        if (!pid && !matches.empty())
+            pid = static_cast<int>(matches.front().first);
+        if (matches.size() > 1)
+            windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_INFO, "MEMORY",
+                "%zu processes named %ls; picked PID %d", matches.size(), processName, pid);
     }
 
     // Get the base address of the process in memory

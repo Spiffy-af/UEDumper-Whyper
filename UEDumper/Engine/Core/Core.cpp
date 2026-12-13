@@ -1503,6 +1503,25 @@ void EngineCore::overrideStructMembers(const EngineStructs::Struct & eStruct)
 	overridingStructMembers.insert(std::pair(eStruct.fullName, eStruct));
 }
 
+// ObjectInfo::target points at a Struct, Enum or Function depending on type. Only Struct and Enum
+// have owningPackage as their first field; Function starts with owningStruct, so casting a Function
+// to Struct* reinterprets a Struct* as a Package* and plants a garbage pointer in dependencyPackages
+// (crashes later in sortPackages). Happens when a member type name matches a function name
+// (e.g. delegate signature functions).
+static EngineStructs::Package* getOwningPackageOfInfo(const ObjectInfo* info)
+{
+	switch (info->type)
+	{
+	case ObjectInfo::OI_Enum:
+		return static_cast<EngineStructs::Enum*>(info->target)->owningPackage;
+	case ObjectInfo::OI_Struct:
+	case ObjectInfo::OI_Class:
+		return static_cast<EngineStructs::Struct*>(info->target)->owningPackage;
+	default:
+		return nullptr;
+	}
+}
+
 void EngineCore::finishPackages()
 {
 	std::unordered_map<std::string, EngineStructs::Enum*> enumLookupTable;
@@ -1609,6 +1628,19 @@ void EngineCore::finishPackages()
 				}
 			}
 
+			// Every consumer (cookMemberArray, SDK/MDK, packageSorter, the viewers)
+			// treats `inherited` as "supers[0] exists". If no super name resolved to
+			// a dumped class/struct (super not in GObjects, or its name failed to
+			// decrypt), emit this one without a base instead of indexing an empty
+			// vector; its members are then padded from offset 0.
+			if (struc->inherited && struc->supers.empty())
+			{
+				windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "CORE",
+					"%s: super %s was not dumped; generating it without a base class",
+					struc->fullName.c_str(), struc->superNames.empty() ? "<none>" : struc->superNames[0].c_str());
+				struc->inherited = false;
+			}
+
 			//this check works only with broken structs
 			if(struc->supers.size() > 0)
 			{
@@ -1655,14 +1687,14 @@ void EngineCore::finishPackages()
 
 					if (subtype.propertyType != PropertyType::ObjectProperty && subtype.propertyType != PropertyType::ClassProperty)
 					{
-						const auto targetPack = subInfo->type == ObjectInfo::OI_Enum ? static_cast<EngineStructs::Enum*>(subInfo->target)->owningPackage : static_cast<EngineStructs::Struct*>(subInfo->target)->owningPackage;
-						if (targetPack->index != package.index)
+						const auto targetPack = getOwningPackageOfInfo(subInfo);
+						if (targetPack && targetPack->index != package.index)
 							package.dependencyPackages.insert(targetPack);
 					}
 				}
 
-				const auto targetPack = info->type == ObjectInfo::OI_Enum ? static_cast<EngineStructs::Enum*>(info->target)->owningPackage : static_cast<EngineStructs::Struct*>(info->target)->owningPackage;
-				if (targetPack->index != package.index)
+				const auto targetPack = getOwningPackageOfInfo(info);
+				if (targetPack && targetPack->index != package.index)
 					package.dependencyPackages.insert(targetPack);
 
 			}
@@ -1680,8 +1712,8 @@ void EngineCore::finishPackages()
 					{
 						type.info = info;
 
-						const auto targetPack = info->type == ObjectInfo::OI_Enum ? static_cast<EngineStructs::Enum*>(info->target)->owningPackage : static_cast<EngineStructs::Struct*>(info->target)->owningPackage;
-						if (targetPack->index != package.index)
+						const auto targetPack = getOwningPackageOfInfo(info);
+						if (targetPack && targetPack->index != package.index)
 							package.dependencyPackages.insert(targetPack);
 					}
 				}
