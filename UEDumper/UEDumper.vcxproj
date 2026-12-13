@@ -32,26 +32,26 @@
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
-    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
     <WholeProgramOptimization>true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
-    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
     <WholeProgramOptimization>true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
@@ -187,6 +187,7 @@
     <ClInclude Include="Engine\Core\EngineStructs.h" />
     <ClInclude Include="Engine\Core\FName_decryption.h" />
     <ClInclude Include="Engine\Core\ObjectsManager.h" />
+    <ClInclude Include="Engine\Core\Pubg\pubg_crypt.h" />
     <ClInclude Include="Engine\enums.h" />
     <ClInclude Include="Engine\Generation\BasicType.h" />
     <ClInclude Include="Engine\Generation\MDK.h" />
@@ -219,6 +220,12 @@
     <ClInclude Include="Frontend\Windows\TopRowButtons.h" />
     <ClInclude Include="Memory\driver.h" />
     <ClInclude Include="Memory\Memory.h" />
+    <ClInclude Include="Memory\WEC\BitmapSentinel.hpp" />
+    <ClInclude Include="Memory\WEC\elevation.h" />
+    <ClInclude Include="Memory\WEC\ia32.hpp" />
+    <ClInclude Include="Memory\WEC\migrate.hpp" />
+    <ClInclude Include="Memory\WEC\pdb.hpp" />
+    <ClInclude Include="Memory\WEC\WEC.hpp" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="Resources\AES\AES.h" />
     <ClInclude Include="Resources\Dumpspace\dumpspace.h" />

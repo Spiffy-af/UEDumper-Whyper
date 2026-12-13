@@ -3,13 +3,38 @@
 
 #include "Engine/Core/Core.h"
 #include "Engine/Core/ObjectsManager.h"
+#if PUBG
+#include "Engine/Core/Pubg/pubg_crypt.h"
+#endif
 
+#if PUBG
+// PUBG stores object-to-object fields as encrypted TEncryptedObjectPtr.
+// decrypt_field_ptr passes an already-plain pointer through, so the getters
+// work both on fixed-up buffers and on raw reads (live editor).
+#define UREADORNULL(x,y) \
+    if (y)          \
+    {               \
+        const uint64_t DECRYPTED_PTR_ = pubg::decrypt_field_ptr(reinterpret_cast<uint64_t>(y)); \
+        if (DECRYPTED_PTR_) return ObjectsManager::getUObject<x>(DECRYPTED_PTR_); \
+    }               \
+    return nullptr;
+// next / super / children are plain fields, not TEncryptedObjectPtr
+#define UREADORNULL_PLAIN(x,y) \
+    if (y)          \
+    {               \
+        const uint64_t PLAIN_PTR_ = pubg::plain_field_ptr(reinterpret_cast<uint64_t>(y)); \
+        if (PLAIN_PTR_) return ObjectsManager::getUObject<x>(PLAIN_PTR_); \
+    }               \
+    return nullptr;
+#else
 #define UREADORNULL(x,y) \
     if (y)          \
     {               \
         return ObjectsManager::getUObject<x>(y);\
     }               \
     return nullptr;
+#define UREADORNULL_PLAIN(x,y) UREADORNULL(x,y)
+#endif
 
 UObject* UObject::getOuter() const
 {
@@ -220,7 +245,7 @@ UClass* AActor::staticClass()
 
 UField* UField::getNext() const
 {
-    UREADORNULL(UField, Next)
+    UREADORNULL_PLAIN(UField, Next)
 }
 
 UClass* UField::staticClass()
@@ -231,12 +256,12 @@ UClass* UField::staticClass()
 template <typename T>
 T* UStruct::getSuper()
 {
-    UREADORNULL(T, SuperStruct)
+    UREADORNULL_PLAIN(T, SuperStruct)
 }
 
 UStruct* UStruct::getSuper() const
 {
-    UREADORNULL(UStruct, SuperStruct)
+    UREADORNULL_PLAIN(UStruct, SuperStruct)
 }
 
 std::vector<UObject*> UStruct::getAllSupers() const
@@ -252,12 +277,12 @@ std::vector<UObject*> UStruct::getAllSupers() const
 template <typename T>
 T* UStruct::getChildren()
 {
-    UREADORNULL(T, Children)
+    UREADORNULL_PLAIN(T, Children)
 }
 
 UField* UStruct::getChildren() const
 {
-    UREADORNULL(UField, Children)
+    UREADORNULL_PLAIN(UField, Children)
 }
 
 UClass* UStruct::staticClass()
@@ -273,7 +298,28 @@ UClass* UStruct::staticClass()
 std::vector<TPair<FName, int64_t>> UEnum::getNames() const
 {
     std::vector<TPair<FName, int64_t>> vec;
-#if UE_VERSION >= UE_5_06
+#if PUBG
+    // PUBG enum elements are 16-byte { number, index, int64 value }: the FName
+    // is stored number-first, so it cannot be read as a plain FName pair.
+    if (Names.Count <= 0 || Names.Count > 4096)
+        return vec;
+    if (!pubg::is_heap_object(reinterpret_cast<uint64_t>(Names.Data)))
+        return vec;
+
+    struct raw_pair
+    {
+        uint32_t number;
+        uint32_t index;
+        int64_t value;
+    };
+    static_assert(sizeof(raw_pair) == 16);
+
+    std::vector<raw_pair> raw(Names.Count);
+    Memory::read(Names.Data, raw.data(), sizeof(raw_pair) * Names.Count);
+    vec.reserve(Names.Count);
+    for (const auto& pair : raw)
+        vec.push_back(TPair{ FName{ .ComparisonIndex = pair.index, .Number = static_cast<int32_t>(pair.number) }, pair.value });
+#elif UE_VERSION >= UE_5_06
     vec.reserve(Names.NumValues);
 
     const FName* NamesPtr_InGame = reinterpret_cast<FName*>(reinterpret_cast<uintptr_t>(Names.Names) & FNameData::MaskPointer);
@@ -392,9 +438,143 @@ UClass* UProperty::staticClass()
 
 int32_t UProperty::getOffset() const
 {
+#if PUBG
+    // the scatter bytes are ciphertext in the cached buffer; `this` is that buffer
+    return pubg::decrypt_offset(reinterpret_cast<uint64_t>(this), objectptr);
+#else
     return Offset;
+#endif
 }
 
+#if PUBG
+namespace
+{
+    // Resolves an encrypted subclass pointer member (Inner / Struct /
+    // PropertyClass / Enum / Key / Value / Element) to a cached UProperty.
+    UProperty* pubg_prop_target(uint64_t raw)
+    {
+        const uint64_t ptr = pubg::decrypt_field_ptr(raw);
+        return ptr ? ObjectsManager::getUObject<UProperty>(ptr) : nullptr;
+    }
+
+    fieldType pubg_type_of(uint64_t raw)
+    {
+        UProperty* prop = pubg_prop_target(raw);
+        return prop ? prop->getType() : fieldType{};
+    }
+}
+
+fieldType UProperty::getType()
+{
+    // PUBGEE ResolvePropertyType: map on the class name, guarded by heap
+    // validation of every decrypted pointer.
+    const auto cls = getClass();
+    const std::string className = cls ? cls->getName() : std::string();
+
+    if (className == "BoolProperty")   return { false, PropertyType::BoolProperty, TYPE_BOOLEAN };
+    if (className == "FloatProperty")  return { false, PropertyType::FloatProperty, TYPE_FLOAT };
+    if (className == "DoubleProperty") return { false, PropertyType::DoubleProperty, TYPE_DOUBLE };
+    if (className == "IntProperty")    return { false, PropertyType::IntProperty, TYPE_I32 };
+    if (className == "UInt32Property") return { false, PropertyType::UInt32Property, TYPE_UI32 };
+    if (className == "Int16Property")  return { false, PropertyType::Int16Property, TYPE_I16 };
+    if (className == "UInt16Property") return { false, PropertyType::UInt16Property, TYPE_UI16 };
+    if (className == "Int64Property")  return { false, PropertyType::Int64Property, TYPE_I64 };
+    if (className == "UInt64Property") return { false, PropertyType::UInt64Property, TYPE_UI64 };
+    if (className == "Int8Property")   return { false, PropertyType::Int8Property, TYPE_I8 };
+    if (className == "ByteProperty")   return { false, PropertyType::ByteProperty, TYPE_UCHAR };
+    if (className == "NameProperty")   return { true,  PropertyType::NameProperty, "FName" };
+    if (className == "StrProperty")    return { true,  PropertyType::StrProperty, "FString" };
+    if (className == "TextProperty")   return { true,  PropertyType::TextProperty, "FText" };
+    if (className == "InterfaceProperty") return { true, PropertyType::InterfaceProperty, "FScriptInterface" };
+    if (className == "DelegateProperty" || className == "MulticastDelegateProperty"
+        || className == "MulticastInlineDelegateProperty" || className == "MulticastSparseDelegateProperty")
+        return { true, PropertyType::MulticastDelegateProperty, "FScriptDelegate" };
+
+    if (className == "StructProperty")
+    {
+        if (const auto* cast = castTo<UStructProperty>(); cast)
+        {
+            if (UProperty* target = pubg_prop_target(reinterpret_cast<uint64_t>(cast->Struct)))
+                return { true, PropertyType::StructProperty, target->getCName() };
+        }
+        return { false, PropertyType::StructProperty, "struct" };
+    }
+    if (className == "ClassProperty" || className == "SoftClassProperty")
+    {
+        if (const auto* cast = castTo<UClassProperty>(); cast)
+        {
+            const auto target = pubg::decrypt_field_ptr(reinterpret_cast<uint64_t>(cast->PropertyClass));
+            if (target && ObjectsManager::getUObject<UObject>(target))
+                return { true, PropertyType::ClassProperty, ObjectsManager::getUObject<UObject>(target)->getCName() };
+        }
+        return { true, PropertyType::ClassProperty, "UClass*" };
+    }
+    if (className == "ObjectProperty" || className == "WeakObjectProperty" || className == "LazyObjectProperty"
+        || className == "SoftObjectProperty" || className == "EncryptedObjectProperty")
+    {
+        PropertyType pt = PropertyType::ObjectProperty;
+        if (className == "WeakObjectProperty") pt = PropertyType::WeakObjectProperty;
+        else if (className == "LazyObjectProperty") pt = PropertyType::LazyObjectProperty;
+        else if (className == "SoftObjectProperty") pt = PropertyType::SoftObjectProperty;
+
+        if (const auto* cast = castTo<UObjectPropertyBase>(); cast)
+        {
+            const auto target = pubg::decrypt_field_ptr(reinterpret_cast<uint64_t>(cast->PropertyClass));
+            if (target)
+            {
+                if (auto* cl = ObjectsManager::getUObject<UObject>(target))
+                    return { true, pt, cl->getCName() };
+            }
+        }
+        return { true, pt, "UObject*" };
+    }
+    if (className == "EnumProperty")
+    {
+        if (const auto* cast = castTo<UEnumProperty>(); cast)
+        {
+            const auto target = pubg::decrypt_field_ptr(reinterpret_cast<uint64_t>(cast->Enum));
+            if (auto* enu = target ? ObjectsManager::getUObject<UEnum>(target) : nullptr)
+                return { true, PropertyType::EnumProperty, enu->getName() };
+        }
+        return { false, PropertyType::EnumProperty, "enum" };
+    }
+    if (className == "ArrayProperty")
+    {
+        if (const auto* cast = castTo<UArrayProperty>(); cast)
+        {
+            const auto inner = pubg_type_of(reinterpret_cast<uint64_t>(cast->Inner));
+            if (inner)
+                return { true, PropertyType::ArrayProperty, "TArray", { inner } };
+        }
+        return { false, PropertyType::ArrayProperty, "TArray" };
+    }
+    if (className == "SetProperty")
+    {
+        if (const auto* cast = castTo<USetProperty>(); cast)
+        {
+            const auto inner = pubg_type_of(reinterpret_cast<uint64_t>(cast->ElementProp));
+            if (inner)
+                return { true, PropertyType::SetProperty, "TSet", { inner } };
+        }
+        return { false, PropertyType::SetProperty, "TSet" };
+    }
+    if (className == "MapProperty")
+    {
+        if (const auto* cast = castTo<UMapProperty>(); cast)
+        {
+            const auto key = pubg_type_of(reinterpret_cast<uint64_t>(cast->KeyProp));
+            const auto value = pubg_type_of(reinterpret_cast<uint64_t>(cast->ValueProp));
+            if (key && value)
+                return { true, PropertyType::MapProperty, "TMap", { key, value } };
+        }
+        return { false, PropertyType::MapProperty, "TMap" };
+    }
+
+    if (!className.empty())
+        return { false, PropertyType::Unknown, className };
+    return { false, PropertyType::Unknown, getName() };
+}
+#else
 fieldType UProperty::getType()
 {
     if (IsA<UDoubleProperty>()) { return    { false, PropertyType::DoubleProperty, UDoubleProperty::typeName() }; }
@@ -481,6 +661,7 @@ fieldType UProperty::getType()
         return { false, PropertyType::Unknown, clas->getName() };
     return { false, PropertyType::Unknown, getName() };
 }
+#endif // PUBG
 
 UClass* UNumericProperty::staticClass()
 {

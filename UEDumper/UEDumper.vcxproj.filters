@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="Header Files">
@@ -10,6 +10,10 @@
     </Filter>
     <Filter Include="Memory">
       <UniqueIdentifier>{251cda58-b7ad-4c78-a4a2-d91e06f65e40}</UniqueIdentifier>
+    </Filter>
+
+    <Filter Include="Memory\WEC">
+      <UniqueIdentifier>{7f1d5c2a-9a4b-4a08-9c5e-2d7b6f0e1a33}</UniqueIdentifier>
     </Filter>
     <Filter Include="Engine">
       <UniqueIdentifier>{5a18df2b-7f98-4f16-ac5d-a237d2e2de72}</UniqueIdentifier>
@@ -176,6 +180,9 @@
     <ClInclude Include="Engine\Core\FName_decryption.h">
       <Filter>Engine\Core</Filter>
     </ClInclude>
+    <ClInclude Include="Engine\Core\Pubg\pubg_crypt.h">
+      <Filter>Engine\Core</Filter>
+    </ClInclude>
     <ClInclude Include="Engine\Live\LiveMemory.h">
       <Filter>Engine\Live</Filter>
     </ClInclude>
@@ -217,6 +224,30 @@
     </ClInclude>
     <ClInclude Include="Memory\Memory.h">
       <Filter>Memory</Filter>
+    </ClInclude>
+
+    <ClInclude Include="Memory\WEC\BitmapSentinel.hpp">
+      <Filter>Memory\WEC</Filter>
+    </ClInclude>
+
+    <ClInclude Include="Memory\WEC\elevation.h">
+      <Filter>Memory\WEC</Filter>
+    </ClInclude>
+
+    <ClInclude Include="Memory\WEC\ia32.hpp">
+      <Filter>Memory\WEC</Filter>
+    </ClInclude>
+
+    <ClInclude Include="Memory\WEC\migrate.hpp">
+      <Filter>Memory\WEC</Filter>
+    </ClInclude>
+
+    <ClInclude Include="Memory\WEC\pdb.hpp">
+      <Filter>Memory\WEC</Filter>
+    </ClInclude>
+
+    <ClInclude Include="Memory\WEC\WEC.hpp">
+      <Filter>Memory\WEC</Filter>
     </ClInclude>
     <ClInclude Include="Resources\AES\AES.h">
       <Filter>Resources\AES</Filter>

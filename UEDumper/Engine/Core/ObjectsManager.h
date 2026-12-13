@@ -21,7 +21,12 @@
 
 //largest size of a (UE) Class that inherits UObject plus padding bytes. You shouldnt have to edit this normally.
 //But if you have to, look at the size of UFunction, these objects are the largest.
+//PUBG: UClass is 0x2B8 (ClassFlags +0x258), so 0x150 truncates every class.
+#if PUBG
+#define UOBJECT_MAX_SIZE 0x400
+#else
 #define UOBJECT_MAX_SIZE 0x150
+#endif
 
 #if UE_VERSION >= UE_4_25
 //the number of FFIELDS to cache. You shouldnt have to change this, this is just for allocating a large enough buffer

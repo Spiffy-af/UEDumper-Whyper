@@ -70,8 +70,16 @@
 /* UE version settings */
 
 //set your games ue version
-#define UE_VERSION UE_4_27
+#define UE_VERSION UE_4_24
 
+
+/* Game target */
+
+// PUBG (pubg_latest.exe / TslGame). PUBG ships a modified 4.x-style reflection
+// (UProperty + UStruct::Children), so this build is pinned to UE_4_24 semantics and
+// every PUBG-specific layout is an explicit override behind PUBG.
+// See HANDOFF_PUBG.md and Engine/Core/Pubg/pubg_crypt.h.
+#define PUBG TRUE
 
 /* SDK and MDK generation */
 //if this is set to true, the SDK will contain static asserts to check whether the struct sizes and members actually match their offsets

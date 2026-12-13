@@ -1,6 +1,10 @@
 #include "Core.h"
+#include <fstream>
 
 #include "FName_decryption.h"
+#if PUBG
+#include "Pubg/pubg_crypt.h"
+#endif
 #include "../UEClasses/UnrealClasses.h"
 #include "../Userdefined/StructDefinitions.h"
 #include "Frontend/Windows/LogWindow.h"
@@ -74,6 +78,69 @@ std::string EngineCore::FNameToString(FName fname)
 	{
 		return FNameCache[fname.ComparisonIndex];
 	}
+
+#if PUBG
+	// PUBG: GNames is a TNameEntryArray whose holder and chunk table are
+	// Xenuine-encrypted (both resolved once in the EngineCore ctor, gNames is
+	// the chunk table). The index is a plaintext ComparisonIndex once the
+	// object fixup ran, but enum name pairs and cached-by-value callers may
+	// pass the ciphertext, so the plaintext lookup falls back to a decrypted
+	// one.
+	{
+		const auto lookup = [](uint32_t index) -> std::string
+		{
+			if (!index || index > pubg::kMaxNameIndex || !gNames)
+				return {};
+
+			const uint32_t chunkIndex = index / pubg::kGNamesChunkSize;
+			if (chunkIndex > pubg::kMaxChunkIndex)
+				return {};
+
+			// No cache probe here: the caller already checked the raw value, and
+			// probing with a ciphertext would hit an entry cached for the same
+			// number as a plaintext index and win over the decrypted lookup.
+			// Chunk pointers inside the table are usually plain, but the
+			// default-key decrypt is harmless when they are not.
+			uint64_t chunk = Memory::read<uint64_t>(gNames + static_cast<uint64_t>(chunkIndex) * 8);
+			if (!pubg::is_heap_object(chunk))
+				chunk = pubg::decrypt_default(chunk);
+			if (!pubg::is_heap_object(chunk))
+				return {};
+
+			const uint64_t slot = chunk + static_cast<uint64_t>(index % pubg::kGNamesChunkSize) * 8;
+			uint64_t entry = Memory::read<uint64_t>(slot);
+			if (!pubg::is_heap_object(entry))
+				entry = pubg::decrypt_default(entry);
+			if (!pubg::is_heap_object(entry))
+				return {};
+
+			char buf[96] = {};
+			Memory::read(reinterpret_cast<void*>(entry + pubg::kNameEntryString), buf, sizeof(buf) - 1);
+			buf[sizeof(buf) - 1] = '\0';
+			if (buf[0] < 0x20 || buf[0] >= 0x7F)
+				return {};
+
+			std::string out(buf);
+			FNameCache.insert(std::pair(static_cast<int>(index), out));
+			return out;
+		};
+
+		std::string resolved = lookup(fname.ComparisonIndex);
+		if (resolved.empty() && fname.ComparisonIndex)
+		{
+			const uint32_t decrypted = pubg::decrypt_name_index(fname.ComparisonIndex);
+			if (decrypted != fname.ComparisonIndex)
+			{
+				if (const auto cached = FNameCache.find(static_cast<int>(decrypted)); cached != FNameCache.end())
+					resolved = cached->second;
+				else
+					resolved = lookup(decrypted);
+			}
+		}
+
+		return resolved.empty() ? std::string("null") : resolved;
+	}
+#endif
 
 	//unreal engine 4.19 - 4.22 fname read function
 #if UE_VERSION < UE_4_23
@@ -395,6 +462,11 @@ bool EngineCore::generateStructOrClass(UStruct* object, std::vector<EngineStruct
 			auto type = prop->getType();
 			member.type = type;
 			member.offset = prop->getOffset();
+#if PUBG
+			//Offset_Internal is encrypted and can fail to decode
+			if (member.offset < 0)
+				continue;
+#endif
 
 			if (type.propertyType == PropertyType::Unknown)
 			{
@@ -519,6 +591,11 @@ bool EngineCore::generateEnum(const UEnum* object, std::vector<EngineStructs::En
 
 		auto fname = FNameToString(name.Key());
 		std::ranges::replace(fname, ':', '_');
+#if PUBG
+		//PUBGEE disambiguates duplicate enum values with the FName instance number
+		if (name.Key().Number > 0)
+			fname += "_" + std::to_string(name.Key().Number);
+#endif
 
 		if (!fname.ends_with("_MAX"))
 			eEnum.members.push_back(std::pair(fname, name.Value()));
@@ -568,6 +645,32 @@ for (auto fieldChild = object->getChildren(); fieldChild; fieldChild = fieldChil
 	eFunction.memoryAddress = fn->objectptr;
 	eFunction.functionFlags = fn->getFunctionFlagsString();
 	eFunction.binaryOffset = fn->Func - Memory::getBaseAddress();
+#if PUBG
+	// One-time sanity check of the UFunction::Func offset (+0xF0). A native exec
+	// pointer has to land inside the module image; if most sampled ones do not,
+	// the layout block in UnrealClasses.h is wrong (PUBGEE still lists 0xE0).
+	{
+		static int sampled = 0;
+		static int inImage = 0;
+		static bool reported = false;
+		const uint64_t nativeFunc = fn->Func;
+		if (!reported && nativeFunc)
+		{
+			const uint64_t base = Memory::getBaseAddress();
+			if (nativeFunc >= base && nativeFunc < base + 0x1AFCC000) inImage++;
+			if (++sampled >= 128)
+			{
+				reported = true;
+				if (inImage * 4 < sampled * 3)
+					windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "ENGINECORE",
+						"UFunction::Func @0xF0 looks wrong (%d/%d sampled in the image) - check the layout against IDA", inImage, sampled);
+				else
+					windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_INFO, "ENGINECORE",
+						"UFunction::Func @0xF0 calibrated: %d/%d sampled pointers are inside the image", inImage, sampled);
+			}
+		}
+	}
+#endif
 
 #if UE_VERSION < UE_4_25
 
@@ -944,7 +1047,111 @@ EngineCore::EngineCore()
 			return;
 		}
 
-#if UE_VERSION < UE_4_24
+#if PUBG
+		// OFFSET_GNAMES points at an encrypted holder qword, not at the table.
+		// holder (key GNames) -> TNameEntryArray*, whose +0x00 is the chunk
+		// table (key GNamesChunks). gNames ends up as the chunk table.
+		{
+			pubg::g_decrypt_stub = pubg::read_decrypt_stub(
+				getOffsetAddress(getOffsetForName("OFFSET_XENUINE_DECRYPT")));
+			windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_INFO, "ENGINECORE",
+				"Xenuine decrypt stub -> 0x%p", reinterpret_cast<void*>(pubg::g_decrypt_stub));
+			if (!pubg::g_decrypt_stub)
+			{
+				windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "ENGINECORE",
+					"Xenuine decrypt slot is invalid! OFFSET_XENUINE_DECRYPT is wrong.");
+				return;
+			}
+
+			// Copy the stub into this process and call it locally (the external
+			// equivalent of PUBGEE's ipc_call). Self-check: the default key on the
+			// GObjects ciphertext must match the transcribed default block.
+			if (pubg::map_local_stub(pubg::g_decrypt_stub))
+			{
+				const uint64_t gobjEnc = Memory::read<uint64_t>(
+					getOffsetAddress(getOffsetForName("OFFSET_GOBJECTS")));
+				uint64_t viaStub = 0;
+				const bool ok = pubg::call_local_stub(pubg::XeKey_Default, gobjEnc, viaStub);
+				const uint64_t viaMath = pubg::decrypt_default(gobjEnc);
+				if (!ok)
+				{
+					windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "PUBGCRYPT",
+						"Local stub call aborted (%u pages mirrored); disabling it and using the emulator.", pubg::g_local_stub.pagesMapped);
+					pubg::g_local_stub.ready = false;
+				}
+				else
+				{
+					windows::LogWindow::Log(viaStub == viaMath ? windows::LogWindow::logLevels::LOGLEVEL_INFO
+							: windows::LogWindow::logLevels::LOGLEVEL_WARNING, "PUBGCRYPT",
+						"Self-check default key: stub=0x%llX math=0x%llX %s (%u game pages mirrored)",
+						viaStub, viaMath, viaStub == viaMath ? "(match)" : "(MISMATCH)", pubg::g_local_stub.pagesMapped);
+				}
+			}
+			else
+			{
+				windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "PUBGCRYPT",
+					"Could not copy the Xenuine stub locally; using the emulator.");
+			}
+
+			const uint64_t holderEnc = Memory::read<uint64_t>(gNames);
+			const uint64_t holder = pubg::decrypt_ptr_keyed(
+				pubg::g_decrypt_stub, pubg::XeKey_GNames, holderEnc);
+			if (!holder)
+			{
+				windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "ENGINECORE",
+					"GNames holder did not decrypt to a heap object!");
+				// Diagnostics: the keyed decrypt is a local replay of the game's
+				// key-dispatched stub (PUBGEE calls the stub in-process instead).
+				// Dump what we saw so the dispatch can be transcribed.
+				{
+					const auto& entry = pubg::key_cache()[pubg::XeKey_GNames];
+					uint64_t walked = holderEnc;
+					pubg::apply_ops(entry.list, walked);
+					windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "PUBGCRYPT",
+						"holderEnc=0x%llX walked=0x%llX ops=%d hardcoded=%d default=0x%llX",
+						holderEnc, walked, static_cast<int>(entry.list.ops.size()),
+						entry.list.hardcoded ? 1 : 0, pubg::decrypt_default(holderEnc));
+					for (size_t i = 0; i < entry.list.ops.size(); i++)
+						windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "PUBGCRYPT",
+							"  op[%d] type=%d val=0x%llX", static_cast<int>(i),
+							static_cast<int>(entry.list.ops[i].type), entry.list.ops[i].val);
+
+					constexpr size_t kStubDump = 0x1000;
+					std::vector<uint8_t> stubBytes(kStubDump);
+					Memory::read(reinterpret_cast<void*>(pubg::g_decrypt_stub), stubBytes.data(), kStubDump);
+					const auto out = EngineSettings::getWorkingDirectory() / "xenuine_stub.bin";
+					std::ofstream f(out, std::ios::binary);
+					f.write(reinterpret_cast<const char*>(stubBytes.data()), kStubDump);
+					f.close();
+					windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "PUBGCRYPT",
+						"Stub 0x%p: wrote 0x%zX bytes to %s", reinterpret_cast<void*>(pubg::g_decrypt_stub),
+						kStubDump, out.string().c_str());
+				}
+				return;
+			}
+			windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_INFO, "ENGINECORE",
+				"GNames holder -> 0x%p", reinterpret_cast<void*>(holder));
+
+			const uint64_t chunksEnc = Memory::read<uint64_t>(holder);
+			const uint64_t chunks = pubg::decrypt_ptr_keyed(
+				pubg::g_decrypt_stub, pubg::XeKey_GNamesChunks, chunksEnc);
+			if (!chunks)
+			{
+				windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "ENGINECORE",
+					"GNames chunk table did not decrypt to a heap object!");
+				return;
+			}
+			windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_INFO, "ENGINECORE",
+				"GNames chunks -> 0x%p", reinterpret_cast<void*>(chunks));
+
+			//chunk 0 must be a name chunk, otherwise a wrong key block was replayed
+			if (!pubg::is_heap_object(Memory::read<uint64_t>(chunks)))
+				windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_WARNING, "ENGINECORE",
+					"GNames chunk[0] is not a heap object - the keyed decrypt blocks are probably wrong.");
+
+			gNames = chunks;
+		}
+#elif UE_VERSION < UE_4_24
 
 		//in < 4.25 we have to get the heap pointer
 		gNames = Memory::read<uint64_t>(gNames);

@@ -362,3 +362,6 @@ MigrationBackup/
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
 /UEDumper/Dumps.host
+/HANDOFF_PUBG.md
+/README.md
+/UEDumper/Memory/WEC/README.md

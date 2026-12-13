@@ -29,6 +29,22 @@ public:
 	//we never needed the vtable so why not make it the object ptr /shrug?
 	uint64_t			objectptr = 0;
 
+#if PUBG
+	/** Name of this object. ComparisonIndex +0x08, Number +0x0C, both encrypted. */
+	FName				NamePrivate = FName();
+
+	/** Flags used to track and report various object states. Encrypted, unused. */
+	EObjectFlags		ObjectFlags = RF_NoFlags;
+
+	/** Index into GObjectArray. Encrypted, unused. */
+	int32_t				InternalIndex = 0;
+
+	/** Object this object resides in. Encrypted. */
+	class UObject* OuterPrivate = nullptr;
+
+	/** Class the object belongs to. Encrypted. */
+	class UClass* ClassPrivate = nullptr;
+#else
 	/** Flags used to track and report various object states. This needs to be 8 byte aligned on 32-bit platforms to reduce memory waste */
 	EObjectFlags		ObjectFlags = RF_NoFlags;
 
@@ -43,6 +59,7 @@ public:
 
 	/** Object this object resides in. */
 	class UObject* OuterPrivate = nullptr;
+#endif
 
 	static std::string typeName() { return "UObject"; }
 
@@ -141,7 +158,7 @@ public:
 
 	static UClass* staticClass();
 
-#if UE_VERSION >= UE_4_22
+#if UE_VERSION >= UE_4_22 && !PUBG
 # if USTRUCT_FAST_ISCHILDOF_IMPL
 private:
 	FStructBaseChain** StructBaseChainArray;
@@ -188,11 +205,17 @@ public:
 	/** This will be the true type of the enum as a string, e.g. "ENamespacedEnum::InnerType" or "ERegularEnum" or "EEnumClass" */
 	FString							CppType;
 
+#if PUBG
+	uint8_t							pad_40[0x8]; // 0x40 (UNVERIFIED: 0x40 in the offsets pack, 0x48 here)
+#endif
 	/** List of pairs of all enum names and values. */
 	FEnumDataType                    Names;
 
 	/** How the enum was originally defined. */
 	ECppForm						CppForm;
+#if PUBG
+	uint8_t							pad_60[0x10]; // 0x5C -> SDK sizeof(UEnum) 0x70
+#endif
 
 	//additional data is not needed, as UEnum is not inherited by any class
 
@@ -203,15 +226,6 @@ public:
 	static UClass* staticClass();
 };
 
-#if UE_VERSION >= UE_4_22
-class FStructBaseChain
-{
-public:
-	FStructBaseChain** StructBaseChainArray;
-	int32_t NumStructBasesInChainMinusOne;
-};
-
-#endif
 
 // https://github.com/EpicGames/UnrealEngine/blob/4.19/Engine/Source/Runtime/CoreUObject/Public/UObject/Class.h#L218
 // https://github.com/EpicGames/UnrealEngine/blob/4.22/Engine/Source/Runtime/CoreUObject/Public/UObject/Class.h#L248
@@ -226,6 +240,21 @@ class UStruct : public UField
 public:
 	using UField::UField;
 
+#if PUBG
+	// PUBG sized (SDK sizeof(UStruct) = 0xE0). UField ends at 0x30; the base
+	// chain is only meaningful for UStruct here, so it lives here and not in
+	// UField. Children is +0xC0 (LinkChild/AddCppProperty) and is the property
+	// link the dump walks - do not let ChildProperties displace it.
+	FStructBaseChain baseChainInheritance; // 0x30
+	uint8_t pad_40[0x18];                  // 0x40
+	UStruct* SuperStruct;                  // 0x58 plain
+	uint8_t pad_60[0x60];                  // 0x60
+	UField* Children;                      // 0xC0 plain
+	uintptr_t ChildProperties;             // 0xC8 unused by the PUBG walk
+	uint8_t pad_d0[0x8];                   // 0xD0
+	int32_t PropertiesSize;                // 0xD8
+	int32_t MinAlignment;                  // 0xDC
+#else
 #if UE_VERSION >= UE_4_22
 #if USTRUCT_FAST_ISCHILDOF_IMPL
 	FStructBaseChain baseChainInheritance;
@@ -356,6 +385,8 @@ public:
 
 #endif
 
+#endif // PUBG
+
 	template <typename T>
 	T* getSuper();
 
@@ -396,6 +427,20 @@ class UFunction : public UStruct
 public:
 	using UStruct::UStruct;
 
+#if PUBG
+	// Func 0xF0 / FunctionFlags 0x108 (2612.1.1.51 offsets pack). PUBGEE still
+	// carries 0x134 for FunctionFlags, but that value cannot fit inside the
+	// SDK's own sizeof(UFunction) == 0x130 and PUBGEE attributes it to the
+	// 2026-12-02 build. The pack was generated on this build: all 16314
+	// FunctionsInfo entries yield in-image RVAs from +0xF0 and only 262
+	// well-formed flag strings from +0x108. EngineCore warns at runtime if a
+	// sampled Func does not land in the image.
+	uint8_t			pad_e0[0x10];      // 0xE0
+	uintptr_t		Func;              // 0xF0 native exec thunk
+	uint8_t			pad_f8[0x10];      // 0xF8
+	EFunctionFlags	FunctionFlags;     // 0x108
+	uint8_t			pad_10c[0x24];     // 0x10C -> sizeof(UFunction) 0x130
+#else
 	/** EFunctionFlags set defined for this function */
 	EFunctionFlags	FunctionFlags;
 
@@ -435,6 +480,7 @@ public:
 
 	/** C++ function this is bound to */
 	uintptr_t		Func;
+#endif // PUBG
 
 	/** String function flags */
 	std::string getFunctionFlagsString() const;
@@ -448,6 +494,13 @@ class UClass : public UStruct
 public:
 	using UStruct::UStruct;
 
+#if PUBG
+	uint8_t		pad_e0[0x38];   // 0xE0
+	uint64_t	CastFlags;      // 0x118
+	uint8_t		pad_120[0x138]; // 0x120
+	uint32_t	ClassFlags;     // 0x258
+	uint8_t		pad_25c[0x5c];  // 0x25C -> 0x2B8
+#endif
 
 	static UClass* staticClass();
 };
@@ -461,6 +514,17 @@ class UProperty : public UField
 public:
 	using UField::UField;
 
+#if PUBG
+	// PUBG sized (SDK sizeof(UProperty) = 0x80). +0x80 is the first subclass
+	// field. OffsetInternal is a 50-way scatter read by getOffset().
+	uint8_t		pad_30[0x14];      // 0x30
+	uint32_t	OffsetInternal;    // 0x44 encrypted
+	int32_t		ArrayDim;          // 0x48
+	uint8_t		pad_4c[0x20];      // 0x4C
+	int32_t		ElementSize;       // 0x6C
+	uint8_t		pad_70[0x8];       // 0x70
+	uint64_t	PropertyFlags;     // 0x78
+#else
 	// Persistent variables.
 	int32_t		ArrayDim;
 	int32_t		ElementSize;
@@ -483,6 +547,7 @@ public:
 
 	/** In memory only: Linked list of properties requiring post constructor initialization.**/
 	UProperty* PostConstructLinkNext;
+#endif // PUBG
 
 	//static std::string typeName() { return "UProperty"; }
 	static UClass* staticClass();
@@ -1241,4 +1306,37 @@ public:
 	std::vector<fieldType> getSubTypes() const { if (!Enum) { DebugBreak(); } return std::vector<fieldType>{ {true, PropertyType::EnumProperty, getEnum()->getName()}}; };
 };
 
+#endif
+#if PUBG
+// Layout guard: the object copy is raw, so member order *is* the layout. These
+// sizes/offsets come from the 2612.1.1.51 SDK dump and PUBGEE offsets.h.
+static_assert(sizeof(UObject) == 0x28, "PUBG UObject size");
+static_assert(offsetof(UObject, NamePrivate) == 0x08, "PUBG NamePrivate");
+static_assert(offsetof(UObject, OuterPrivate) == 0x18, "PUBG OuterPrivate");
+static_assert(offsetof(UObject, ClassPrivate) == 0x20, "PUBG ClassPrivate");
+
+static_assert(sizeof(UField) == 0x30, "PUBG UField size");
+static_assert(offsetof(UField, Next) == 0x28, "PUBG UField::Next");
+
+static_assert(sizeof(UStruct) == 0xE0, "PUBG UStruct size");
+static_assert(offsetof(UStruct, SuperStruct) == 0x58, "PUBG UStruct::SuperStruct");
+static_assert(offsetof(UStruct, Children) == 0xC0, "PUBG UStruct::Children");
+static_assert(offsetof(UStruct, PropertiesSize) == 0xD8, "PUBG UStruct::PropertiesSize");
+
+static_assert(sizeof(UProperty) == 0x80, "PUBG UProperty size");
+static_assert(offsetof(UProperty, OffsetInternal) == 0x44, "PUBG OffsetInternal");
+static_assert(offsetof(UProperty, ArrayDim) == 0x48, "PUBG ArrayDim");
+static_assert(offsetof(UProperty, ElementSize) == 0x6C, "PUBG ElementSize");
+static_assert(offsetof(UProperty, PropertyFlags) == 0x78, "PUBG PropertyFlags");
+static_assert(offsetof(UArrayProperty, Inner) == 0x80, "PUBG Inner");
+static_assert(offsetof(UEnumProperty, Enum) == 0x88, "PUBG Enum");
+
+static_assert(offsetof(UFunction, Func) == 0xF0, "PUBG Func");
+static_assert(offsetof(UFunction, FunctionFlags) == 0x108, "PUBG FunctionFlags");
+static_assert(offsetof(UClass, CastFlags) == 0x118, "PUBG CastFlags");
+static_assert(offsetof(UClass, ClassFlags) == 0x258, "PUBG ClassFlags");
+static_assert(offsetof(UEnum, Names) == 0x48, "PUBG UEnum::Names");
+static_assert(sizeof(UFunction) == 0x130, "PUBG UFunction size");
+static_assert(sizeof(UEnum) == 0x70, "PUBG UEnum size");
+static_assert(sizeof(UClass) <= UOBJECT_MAX_SIZE, "PUBG UClass fits in UOBJECT_MAX_SIZE");
 #endif

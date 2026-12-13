@@ -2,6 +2,12 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 
+// WEC (Memory/WEC) uses std::numeric_limits<>::max(); Windows.h's min/max macros break it.
+// Must be defined before any Windows.h include.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 /// Windows APIS
 #include <Windows.h>
 #include <filesystem>

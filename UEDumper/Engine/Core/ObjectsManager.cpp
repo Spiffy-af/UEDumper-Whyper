@@ -4,6 +4,29 @@
 #include "../UEClasses/UnrealClasses.h"
 #include "Frontend/Windows/LogWindow.h"
 #include "Memory/memory.h"
+#if PUBG
+#include "Pubg/pubg_crypt.h"
+#endif
+
+#if PUBG
+// Decrypts the encrypted UObject header fields in place. Runs on the cached
+// buffer right after every read (and after verifyUBigObjectSize re-reads and
+// rewrites object[0]), so all later code sees plain pointers and a plaintext
+// ComparisonIndex.
+static void pubg_fixup_object(void* buffer)
+{
+	auto* obj = reinterpret_cast<UObject*>(buffer);
+
+	obj->NamePrivate.ComparisonIndex = pubg::decrypt_name_index(obj->NamePrivate.ComparisonIndex);
+	obj->NamePrivate.Number = pubg::decrypt_name_number(obj->NamePrivate.Number);
+
+	const uint64_t outer = pubg::decrypt_outer(reinterpret_cast<uint64_t>(obj->OuterPrivate));
+	obj->OuterPrivate = pubg::is_heap_object(outer) ? reinterpret_cast<UObject*>(outer) : nullptr;
+
+	const uint64_t cls = pubg::resolve_class(reinterpret_cast<uint64_t>(obj->ClassPrivate));
+	obj->ClassPrivate = pubg::is_heap_object(cls) ? reinterpret_cast<UClass*>(cls) : nullptr;
+}
+#endif
 
 void ObjectsManager::verifyUBigObjectSize(UObjectManager::UBigObject* bigObjectPtr, int requiredSize)
 {
@@ -25,6 +48,10 @@ void ObjectsManager::verifyUBigObjectSize(UObjectManager::UBigObject* bigObjectP
 		Memory::read(UObjectGamePtr, &bigObjectPtr->object, requiredSize);
 		//overwrite vtable again with the pointer
 		*reinterpret_cast<void**>(bigObjectPtr->object) = UObjectGamePtr;
+#if PUBG
+		//the re-read brought the ciphertext back, decrypt the header again
+		pubg_fixup_object(bigObjectPtr->object);
+#endif
 		//new readsize
 		bigObjectPtr->readSize = requiredSize;
 	}
@@ -67,7 +94,34 @@ ObjectsManager::ObjectsManager()
 		return;
 	}
 
+#if PUBG
+	// PUBG's object array is a flat FUObjectItem block behind one encrypted
+	// global; the element count is a separate global, not a struct field.
+	{
+		const uint64_t arrayEnc = Memory::read<uint64_t>(UObjectAddr);
+		uint64_t array = pubg::decrypt_default(arrayEnc);
+		if (!pubg::is_heap_object(array))
+			array = pubg::is_heap_object(arrayEnc) ? arrayEnc : 0;
+
+		if (!array)
+		{
+			windows::LogWindow::Log(windows::LogWindow::logLevels::LOGLEVEL_ERROR, "OBJECTSMANAGER",
+				"GObjects global did not decrypt to a heap object! OFFSET_GOBJECTS is wrong.");
+			errorReason = windows::LogWindow::getLastLogMessage();
+			STOP_OPERATION();
+			return;
+		}
+
+		const uint64_t countAddr = EngineCore::getOffsetAddress(
+			EngineCore::getOffsetForName("OFFSET_GOBJECTS_COUNT"));
+		const int32_t numElements = countAddr ? Memory::read<int32_t>(countAddr) : 0;
+
+		gUObjectManager.UObjectArray.Objects = reinterpret_cast<FUObjectItem**>(array);
+		gUObjectManager.UObjectArray.NumElements = numElements;
+	}
+#else
 	gUObjectManager.UObjectArray = Memory::read<TypeUObjectArray>(UObjectAddr);
+#endif
 
 #if GOBJECTS_XOR_ECRYPTION_KEY
 	gUObjectManager.UObjectArray.Objects = reinterpret_cast<FUObjectItem**>((decryptPointer(reinterpret_cast<uint64_t>(gUObjectManager.UObjectArray.Objects))));
@@ -152,8 +206,8 @@ void ObjectsManager::copyGObjectPtrs(int64_t& finishedBytes, int64_t& totalBytes
 		return;
 	}
 
-#if UE_VERSION < UE_4_20
-	//no chunks
+#if PUBG || UE_VERSION < UE_4_20
+	//no chunks (PUBG: one flat item array)
 	const uint64_t objectArrayStart = reinterpret_cast<uint64_t>(gUObjectManager.UObjectArray.Objects);
 
 	while (finishedBytes + 0x100 < totalBytes)
@@ -233,7 +287,14 @@ void ObjectsManager::copyUBigObjects(int64_t& finishedBytes, int64_t& totalBytes
 	for (int32_t i = 0; i < gUObjectManager.UObjectArray.NumElements; i++)
 	{
 		//get the real UObject address
-		const uint64_t UObjectAddress = *reinterpret_cast<uint64_t*>(gUObjectManager.pGObjectPtrArray + (i * FUOBJECTITEM_SIZE) + FUOBJECTITEM_OBJECTPTR_OFFSET);
+		uint64_t UObjectAddress = *reinterpret_cast<uint64_t*>(gUObjectManager.pGObjectPtrArray + (i * FUOBJECTITEM_SIZE) + FUOBJECTITEM_OBJECTPTR_OFFSET);
+#if PUBG
+		//the item object pointer is plain; only decrypt when it is not
+		if (UObjectAddress && !pubg::is_heap_object(UObjectAddress))
+			UObjectAddress = pubg::decrypt_default(UObjectAddress);
+		if (UObjectAddress && !pubg::is_heap_object(UObjectAddress))
+			UObjectAddress = 0;
+#endif
 		//this happens quite often, those objects just got deleted
 		//the array is like a block of cheese with holes
 		if (!UObjectAddress) {
@@ -250,6 +311,10 @@ void ObjectsManager::copyUBigObjects(int64_t& finishedBytes, int64_t& totalBytes
 
 			//these are all UObjects. We just override the VTABLE with the UObjectAddress (look at UnrealClasses.h)
 			*reinterpret_cast<uint64_t*>(newBigObject->object) = UObjectAddress;
+
+#if PUBG
+			pubg_fixup_object(newBigObject->object);
+#endif
 
 			newBigObject->valid = true;
 
